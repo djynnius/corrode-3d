@@ -1,0 +1,11 @@
+[package]
+name = "corrode-film"
+description = "Film layer for Corrode 3D: filmbacks, lenses, shots and the shot grammar."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+corrode-core.workspace = true

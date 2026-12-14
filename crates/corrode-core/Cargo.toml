@@ -1,0 +1,11 @@
+[package]
+name = "corrode-core"
+description = "Corrode 3D engine: scene, time, cameras, lights and renderers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+wgpu.workspace = true

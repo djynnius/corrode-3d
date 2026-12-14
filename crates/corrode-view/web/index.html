@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Corrode View</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #111;
+        color: #ddd;
+        font: 16px/1.5 system-ui, sans-serif;
+        overflow: hidden;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      #message {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        padding: 2rem;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="message" hidden></div>
+    <script type="module">
+      import init from "./corrode_view.js";
+
+      const message = document.getElementById("message");
+      init().catch((error) => {
+        message.hidden = false;
+        message.textContent =
+          "Corrode View could not start. This browser may not support WebGPU. (" + error + ")";
+      });
+    </script>
+  </body>
+</html>
