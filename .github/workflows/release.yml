@@ -1,9 +1,11 @@
 name: Release
 
 # Push a tag such as v0.1.0 to build every target and publish a release.
+# Running it by hand builds and packages everything but publishes nothing.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,7 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - if: github.ref_type == 'tag'
+        run: |
           version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version $version"
@@ -133,6 +136,7 @@ jobs:
       - name: Write checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Create the release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
