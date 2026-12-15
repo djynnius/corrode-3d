@@ -505,13 +505,19 @@ name = "corrode-view"
 version = "0.0.1"
 dependencies = [
  "android_logger",
+ "bytemuck",
  "console_error_panic_hook",
  "corrode-core",
+ "corrode-film",
  "env_logger",
+ "js-sys",
  "log",
  "pollster",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
  "winit",
 ]
 

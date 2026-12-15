@@ -1654,8 +1654,9 @@ impl Renderer {
         self.read_back(&texture, width, height, settings.display)
     }
 
+    /// Copy a texture of [`PICTURE_FORMAT`] out of the graphics device.
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_back(
+    pub fn read_back(
         &self,
         texture: &wgpu::Texture,
         width: u32,

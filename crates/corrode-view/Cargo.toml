@@ -16,7 +16,10 @@ path = "src/main.rs"
 
 [dependencies]
 corrode-core.workspace = true
+corrode-film = { path = "../corrode-film", version = "0.0.1" }
 log.workspace = true
+bytemuck.workspace = true
+web-time = "1"
 winit = "0.30"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -33,6 +36,12 @@ winit = { version = "0.30", features = ["android-native-activity"] }
 console_error_panic_hook = "0.1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Document", "Element", "Location", "Response", "Url", "Window"] }
+
+[dev-dependencies]
+pollster = "1"
+serde_json = "1"
 
 [package.metadata.android]
 package = "dev.corrode.view"

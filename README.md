@@ -4,7 +4,7 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 5, references.** Corrode takes a project file that
+**Status: milestone 6, viewer.** Corrode takes a project file that
 describes sets and shots in film terms ("medium close-up of MARA over JOE's
 shoulder, push in 40 cm"), works out exact cameras, answers questions about
 each shot without rendering it, and renders stills and an animatic. It
@@ -16,8 +16,9 @@ sees the pictures directly. There are two renderers that share one camera,
 one set of lights and one colour pipeline: a quick preview, and a
 path-traced reference that also writes EXR files with render passes.
 Rendering runs from the command line with no display needed. The viewer
-shows a scene and switches between the two renderers, but has no other
-controls yet.
+plays a project shot by shot on desktop, Android and in the browser, with a
+timeline, a camera to look around the set with, and each shot's reference
+laid over the picture.
 
 ## Install
 
@@ -180,6 +181,44 @@ add it to a client that reads an `mcpServers` list:
 { "mcpServers": { "corrode": { "command": "corrode", "args": ["mcp"] } } }
 ```
 
+### The viewer
+
+```sh
+corrode-view film.json                       # play a project
+corrode-view film.json --shot 1C --overlay 0.5
+corrode-view scene.glb                       # look at a single scene
+corrode-view film.json --shot 1C --snapshot view.png   # no window needed
+```
+
+The viewer plays a project through each shot's camera, in the project's
+picture shape, with the shots laid out along a timeline. It only looks:
+nothing it does changes the project.
+
+| Do this | With |
+|---|---|
+| Play and stop | Space, or PLAY |
+| Step a frame | Left and right |
+| Step a shot | Up and down, or PREV and NEXT |
+| Go anywhere | Click or drag on the timeline |
+| Look around the set | Drag in the picture; right-drag or two fingers to slide; wheel or pinch to come closer |
+| Back to the shot's camera | C, or CAM |
+| Lay the shot's reference over the picture | O, or REF; `[` and `]` for how strongly |
+| Preview or reference renderer | R, or RENDER |
+| Hide the bars | H |
+
+- A shot that is not blocked yet shows its storyboard panel, and is brown
+  on the timeline.
+- The reference renderer builds its picture up while a frame is held;
+  playing always uses the preview.
+- `--snapshot` writes exactly what the window would show, without opening
+  one, so an agent can see what a person reviewing will see.
+- **Browser:** serve `dist/web` (see Building) with the project beside it
+  and open `index.html?project=film.json`, or `?scene=set.glb`. Models must
+  be `.glb`. It needs a browser with WebGPU.
+- **Android:** the app plays the example film. To play your own, put
+  `project.json` with its models and references in
+  `Android/data/dev.corrode.view/files/`.
+
 ### The camera
 
 ```sh
@@ -270,7 +309,9 @@ glowing panel to within 1%), the sky and ground lighting the scene with
 proper shadowing, motion blur, EXR output and passes.
 
 Not yet: poses for figures (they only stand), following a moving subject
-with the solver, white balance, shot sheets and plan views, solving a
+with the solver, white balance, shot sheets and plan views, notes written
+from the viewer, video references shown in the viewer, opening a file from
+inside the viewer, solving a
 camera from points marked on a reference still, changing a project by
 patches, named camera
 models (give the sensor size instead), anamorphic lenses, focus breathing
@@ -278,6 +319,12 @@ and lens distortion, HDR (PQ) and P3 displays, auto-exposure, animation and
 skinning (files show their rest pose), image-based lighting, shadows from
 point and spot lights in the preview, and any glTF extension beyond
 `KHR_lights_punctual` and `KHR_materials_emissive_strength`.
+
+Known limits of the viewer: it has been checked by drawing its window to a
+picture on a software renderer, and its browser build by loading a project
+in headless Chromium, which cannot show WebGPU pictures. It has not yet
+been tried by hand on a desktop screen, a phone or a visible browser, so
+how dragging and pinching feel is untested. There is no WebGL2 fallback.
 
 Known limits of working from references: panels are found on sheets that
 are roughly square-on (a couple of degrees of turn is fine; a sheet
@@ -321,7 +368,7 @@ cargo apk build -p corrode-view --lib
 | `crates/corrode-core` | Engine: scene, glTF import, preview and reference renderers, EXR writer, time. No windowing. |
 | `crates/corrode-film` | Film layer: projects, sets and shots, the shot grammar and framing solver, queries, filmbacks, storyboard panels, shot lists, comparing with references. |
 | `crates/corrode-cli` | The `corrode` command and its tool server. Every command accepts `--json`. |
-| `crates/corrode-view` | Viewer for desktop, Android and the browser. |
+| `crates/corrode-view` | Viewer and player for desktop, Android and the browser. |
 
 ## Tests
 

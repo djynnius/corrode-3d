@@ -274,9 +274,30 @@ impl StageObject {
     }
 }
 
+/// Where a set's model files come from.
+#[derive(Clone, Copy)]
+enum Models<'a> {
+    Folder(&'a Path),
+    Read(&'a dyn Fn(&str) -> Result<Vec<u8>, String>),
+}
+
 impl Stage {
     /// Build a set. Model files are looked for relative to `folder`.
     pub fn build(set: &Set, folder: &Path) -> Result<Self, String> {
+        Self::build_using(set, Models::Folder(folder))
+    }
+
+    /// Build a set where there is no folder to read from, as in a browser.
+    /// `read` is asked for each model file by the name the set gives it,
+    /// and must hand back a `.glb`, or a `.gltf` with everything embedded.
+    pub fn build_from(
+        set: &Set,
+        read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        Self::build_using(set, Models::Read(read))
+    }
+
+    fn build_using(set: &Set, folder: Models<'_>) -> Result<Self, String> {
         let mut stage = Self {
             scene: Scene::default(),
             objects: Vec::new(),
@@ -304,7 +325,7 @@ impl Stage {
         Ok(stage)
     }
 
-    fn add_object(&mut self, object: &Object, folder: &Path) -> Result<(), String> {
+    fn add_object(&mut self, object: &Object, folder: Models<'_>) -> Result<(), String> {
         let position = Vec3::from(object.position);
         let rotation_deg = Vec3::from(object.rotation_deg);
         let scale = match object.kind {
@@ -408,12 +429,18 @@ impl Stage {
         &mut self,
         object: &Object,
         root: usize,
-        folder: &Path,
+        folder: Models<'_>,
     ) -> Result<Vec<[Vec3; 3]>, String> {
         let file = object.file.as_deref().unwrap_or_default();
-        let path = folder.join(file);
-        let imported = gltf_import::load(&path)
-            .map_err(|error| format!("object \"{}\": {error}", object.id))?;
+        let imported = match folder {
+            Models::Folder(folder) => gltf_import::load(folder.join(file)),
+            Models::Read(read) => {
+                let bytes =
+                    read(file).map_err(|error| format!("object \"{}\": {error}", object.id))?;
+                gltf_import::load_slice(&bytes)
+            }
+        }
+        .map_err(|error| format!("object \"{}\": {error}", object.id))?;
         for warning in imported.warnings {
             self.warnings.push(format!("{file}: {warning}"));
         }
