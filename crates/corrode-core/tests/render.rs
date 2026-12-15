@@ -10,16 +10,17 @@
 use std::f32::consts::PI;
 use std::path::PathBuf;
 
+use corrode_core::camera::{ExposureSettings, Filmback, Focus};
+use corrode_core::color::{self, Display};
 use corrode_core::frame::Frame;
-use corrode_core::glam::Vec3;
+use corrode_core::glam::{DVec3, Quat, Vec3};
 use corrode_core::gpu::{self, Gpu};
-use corrode_core::render::{RenderSettings, Renderer, ToneMapping};
+use corrode_core::render::{Exposure, PICTURE_FORMAT, RenderSettings, Renderer, ToneMapping};
 use corrode_core::scene::{
     Camera, Environment, Image, Light, LightKind, Material, Projection, Scene, Texture, Transform,
     Wrap,
 };
 use corrode_core::shapes;
-use corrode_core::wgpu;
 
 fn open_gpu() -> Option<Gpu> {
     let instance = gpu::instance(None);
@@ -36,7 +37,7 @@ fn open_gpu() -> Option<Gpu> {
 }
 
 fn render(gpu: &Gpu, scene: &Scene, settings: RenderSettings, width: u32, height: u32) -> Frame {
-    let mut renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut renderer = Renderer::new(gpu, PICTURE_FORMAT);
     let uploaded = renderer.upload(scene);
     let view = scene
         .view_from(scene.camera_nodes()[0])
@@ -391,7 +392,7 @@ fn see_through_surfaces_blend_over_what_is_behind() {
 fn pictures_that_are_too_large_are_refused() {
     let Some(gpu) = open_gpu() else { return };
     let scene = Scene::demo();
-    let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
     let uploaded = renderer.upload(&scene);
     let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
     let too_large = renderer.max_size() + 1;
@@ -404,6 +405,394 @@ fn pictures_that_are_too_large_are_refused() {
             .render_frame(&uploaded, &view, &RenderSettings::default(), 0, 8)
             .is_err()
     );
+}
+
+/// ACEScg colours and what the ACES 1.3 "SDR Video" view shows for them on
+/// an sRGB display and on a Rec.709 video display, as encoded values from 0
+/// to 1.
+///
+/// These come from OpenColorIO 2.6 with its built-in ACES 1.3 configuration
+/// (cg-config-v2.2.0_aces-v1.3_ocio-v2.4), clamped to the display's range as
+/// the Academy's reference transform does.
+const ACES_REFERENCE: &[([f32; 3], [f32; 3], [f32; 3])] = &[
+    (
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.000213, 0.000213, 0.000213],
+    ),
+    (
+        [0.001, 0.001, 0.001],
+        [0.0, 0.0, 0.0],
+        [0.000213, 0.000213, 0.000213],
+    ),
+    (
+        [0.01, 0.01, 0.01],
+        [0.012837, 0.012837, 0.012837],
+        [0.056078, 0.056078, 0.056078],
+    ),
+    (
+        [0.05, 0.05, 0.05],
+        [0.12452, 0.12452, 0.12452],
+        [0.170161, 0.170161, 0.170161],
+    ),
+    (
+        [0.18, 0.18, 0.18],
+        [0.355952, 0.355953, 0.355953],
+        [0.389528, 0.389529, 0.389528],
+    ),
+    (
+        [0.5, 0.5, 0.5],
+        [0.647203, 0.647203, 0.647203],
+        [0.665595, 0.665595, 0.665595],
+    ),
+    (
+        [1.0, 1.0, 1.0],
+        [0.811975, 0.811975, 0.811975],
+        [0.821777, 0.821777, 0.821777],
+    ),
+    (
+        [2.0, 2.0, 2.0],
+        [0.903731, 0.903731, 0.903731],
+        [0.90875, 0.90875, 0.90875],
+    ),
+    (
+        [4.0, 4.0, 4.0],
+        [0.955285, 0.955285, 0.955285],
+        [0.957616, 0.957616, 0.957616],
+    ),
+    (
+        [16.0, 16.0, 16.0],
+        [0.999741, 0.999741, 0.999741],
+        [0.999755, 0.999755, 0.999755],
+    ),
+    (
+        [0.18, 0.02, 0.02],
+        [0.400946, 0.0, 0.041214],
+        [0.432176, 0.0, 0.091198],
+    ),
+    (
+        [0.02, 0.18, 0.02],
+        [0.0, 0.371857, 0.0],
+        [0.0, 0.404604, 0.0],
+    ),
+    (
+        [0.02, 0.02, 0.18],
+        [0.0, 0.033814, 0.367377],
+        [0.0, 0.083956, 0.400358],
+    ),
+    ([1.0, 0.0, 0.0], [0.959399, 0.0, 0.0], [0.961516, 0.0, 0.0]),
+    ([0.0, 1.0, 0.0], [0.0, 0.849945, 0.0], [0.0, 0.857767, 0.0]),
+    ([0.0, 0.0, 1.0], [0.0, 0.0, 0.852412], [0.0, 0.0, 0.860106]),
+    (
+        [4.0, 0.5, 0.1],
+        [1.0, 0.646242, 0.229361],
+        [1.0, 0.664684, 0.269537],
+    ),
+    (
+        [0.1, 0.5, 4.0],
+        [0.0, 0.672765, 0.980765],
+        [0.0, 0.689824, 0.981768],
+    ),
+    (
+        [0.4, 0.25, 0.18],
+        [0.628707, 0.433075, 0.351374],
+        [0.648064, 0.46263, 0.385189],
+    ),
+    (
+        [0.118, 0.087, 0.059],
+        [0.285567, 0.199348, 0.143026],
+        [0.322813, 0.241088, 0.187702],
+    ),
+    (
+        [0.6, 0.5, 0.1],
+        [0.741889, 0.643461, 0.177027],
+        [0.755345, 0.662048, 0.219931],
+    ),
+    (
+        [0.05, 0.2, 0.3],
+        [0.0, 0.397728, 0.502916],
+        [0.0, 0.429126, 0.52883],
+    ),
+    (
+        [0.3, 0.05, 0.25],
+        [0.597251, 0.0, 0.456009],
+        [0.618247, 0.0, 0.484369],
+    ),
+    (
+        [2.0, 2.0, 0.2],
+        [0.926331, 0.90574, 0.397617],
+        [0.930171, 0.910654, 0.429021],
+    ),
+    (
+        [0.01, 0.002, 0.03],
+        [0.015568, 0.0, 0.079676],
+        [0.060771, 0.0, 0.127655],
+    ),
+    (
+        [0.9, 0.3, 0.0],
+        [0.900891, 0.465577, 0.0],
+        [0.906058, 0.493438, 0.0],
+    ),
+];
+
+#[test]
+fn aces_output_matches_the_reference() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+    let rec709_from_acescg = color::rgb_from_rgb(&color::REC709, &color::AP1);
+
+    let mut worst = 0.0_f32;
+    for (acescg, srgb, rec709) in ACES_REFERENCE {
+        // A surface that reflects nothing and glows with exactly this
+        // colour. Materials are authored in Rec.709, so convert it back.
+        let emissive = (rec709_from_acescg * DVec3::from(acescg.map(f64::from)))
+            .to_array()
+            .map(|value| value as f32);
+        let scene = floor_scene(Material {
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            emissive,
+            ..matte(0.0)
+        });
+        let uploaded = renderer.upload(&scene);
+        let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+
+        for (display, expected) in [(Display::Srgb, srgb), (Display::Rec709, rec709)] {
+            let settings = RenderSettings {
+                tone_mapping: ToneMapping::Aces,
+                display,
+                ..RenderSettings::default()
+            };
+            let frame = renderer
+                .render_frame(&uploaded, &view, &settings, 8, 8)
+                .unwrap();
+            let pixel = frame.pixel(4, 4);
+            for channel in 0..3 {
+                let difference = (f32::from(pixel[channel]) - expected[channel] * 255.0).abs();
+                worst = worst.max(difference);
+                // Half a step of rounding plus one step of tolerance.
+                assert!(
+                    difference <= 1.5,
+                    "{acescg:?} on {display:?}: expected {:?}, got {pixel:?}",
+                    expected.map(|value| value * 255.0)
+                );
+            }
+        }
+    }
+    eprintln!("largest difference from the reference: {worst:.2} of 255");
+}
+
+#[test]
+fn physical_exposure_puts_a_metered_grey_card_where_it_should_be() {
+    let Some(gpu) = open_gpu() else { return };
+    let camera = ExposureSettings {
+        t_stop: 2.8,
+        shutter_seconds: 1.0 / 48.0,
+        iso: 800.0,
+    };
+    // An 18% grey card under exactly the light a meter asks for.
+    let lux = camera.metered_lux() as f32;
+    let mut scene = floor_scene(matte(0.18));
+    scene.add_light(sun(lux), straight_down());
+
+    let settings = RenderSettings {
+        exposure: Exposure::Physical(camera),
+        ..measured()
+    };
+    let frame = render(&gpu, &scene, settings, 16, 16);
+    let expected = head_on(0.18, lux) * camera.multiplier() as f32;
+    // About 12% of the sensor's range, the standard place for middle grey:
+    // 250 / 120 of the card's reflectance over pi, plus its faint sheen.
+    assert!((expected - 0.1212).abs() < 0.001, "{expected}");
+    assert_grey(frame.pixel(8, 8), srgb(expected), 1.5, "metered grey card");
+
+    // One stop more sensitivity doubles what is recorded.
+    let faster = RenderSettings {
+        exposure: Exposure::Physical(ExposureSettings {
+            iso: 1600.0,
+            ..camera
+        }),
+        ..measured()
+    };
+    let frame = render(&gpu, &scene, faster, 16, 16);
+    assert_grey(
+        frame.pixel(8, 8),
+        srgb(expected * 2.0),
+        1.5,
+        "one stop faster",
+    );
+}
+
+fn srgb_to_linear(value: u8) -> f64 {
+    let v = f64::from(value) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Where along a row of values the brightness first reaches `level`, in
+/// pixels, found by joining neighbouring pixels with straight lines.
+fn crossing(row: &[f64], level: f64) -> f64 {
+    let index = row
+        .windows(2)
+        .position(|pair| pair[0] < level && pair[1] >= level)
+        .expect("the row crosses the level");
+    index as f64 + (level - row[index]) / (row[index + 1] - row[index])
+}
+
+/// The share of a disc of radius 1 that lies to the left of the line x = t.
+fn disc_share(t: f64) -> f64 {
+    0.5 + (t * (1.0 - t * t).sqrt() + t.asin()) / std::f64::consts::PI
+}
+
+#[test]
+fn out_of_focus_blur_matches_the_thin_lens_formula() {
+    let Some(gpu) = open_gpu() else { return };
+
+    let filmback = Filmback::FULL_FRAME;
+    let (width, height) = (1024_u32, 64_u32);
+    let aspect = f64::from(width) / f64::from(height);
+
+    for (focal_length_mm, f_stop, focus_m, subject_m) in [
+        (100.0, 2.0, 1.0, 3.0),
+        (100.0, 4.0, 1.0, 3.0),
+        (50.0, 1.4, 4.0, 1.5),
+        (85.0, 2.8, 2.0, 10.0),
+    ] {
+        let focus = Focus {
+            focal_length_mm,
+            f_stop,
+            distance_m: focus_m,
+        };
+
+        // A glowing white sheet that fills the right half of the picture,
+        // `subject_m` metres from the lens, against black. Its edge runs
+        // down the middle.
+        let mut scene = Scene {
+            environment: Environment::BLACK,
+            ..Scene::default()
+        };
+        let glow = scene.add_material(Material {
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            emissive: [1.0; 3],
+            ..matte(0.0)
+        });
+        scene.add_mesh(
+            shapes::plane(100.0, 100.0).with_material(glow),
+            Transform {
+                translation: Vec3::new(50.0, 0.0, -subject_m as f32),
+                // Stand the sheet up to face the camera.
+                rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::ONE,
+            },
+        );
+        scene.add_camera(
+            Camera {
+                name: None,
+                projection: Projection::Perspective {
+                    yfov: filmback.picture_vertical_fov(focal_length_mm, aspect) as f32,
+                    znear: 0.05,
+                },
+            },
+            Transform::IDENTITY,
+        );
+
+        let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+        let uploaded = renderer.upload(&scene);
+        let mut view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+        view.lens = Some(focus.thin_lens());
+        let settings = RenderSettings {
+            lens_samples: 256,
+            ..measured()
+        };
+        let frame = renderer
+            .render_frame(&uploaded, &view, &settings, width, height)
+            .unwrap();
+
+        let row: Vec<f64> = (0..width)
+            .map(|x| srgb_to_linear(frame.pixel(x, height / 2)[0]))
+            .collect();
+        assert!(row[0] < 0.01 && row[width as usize - 1] > 0.99, "edges");
+
+        // Across a blurred edge, brightness follows the share of the lens
+        // opening that can see the sheet. For a round opening the middle
+        // half of that rise spans a known fraction of the blur's width.
+        let quarter = {
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..60 {
+                let middle = (low + high) * 0.5;
+                if disc_share(middle) < 0.75 {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let measured_px = (crossing(&row, 0.75) - crossing(&row, 0.25)) / quarter;
+
+        let expected_px = focus.blur_mm(subject_m) / filmback.width_mm * f64::from(width);
+        let error = (measured_px - expected_px).abs() / expected_px;
+        eprintln!(
+            "{focal_length_mm} mm f/{f_stop} focused at {focus_m} m, subject at {subject_m} m: \
+             expected {expected_px:.2} px of blur, measured {measured_px:.2} px ({:.2}% off)",
+            error * 100.0
+        );
+        assert!(error < 0.02, "blur is {:.1}% off", error * 100.0);
+
+        // The edge itself does not move: half brightness stays in the middle.
+        assert!((crossing(&row, 0.5) + 0.5 - f64::from(width) / 2.0).abs() < 1.0);
+    }
+}
+
+#[test]
+fn things_at_the_focus_distance_stay_sharp() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    scene.add_light(sun(PI), straight_down());
+    // A small dark square lying on the floor.
+    let dark = scene.add_material(matte(0.0));
+    scene.add_mesh(
+        shapes::plane(1.0, 1.0).with_material(dark),
+        Transform::from_translation(Vec3::new(0.0, 0.01, 0.0)),
+    );
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+    let uploaded = renderer.upload(&scene);
+    let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+    let sharp = renderer
+        .render_frame(&uploaded, &view, &measured(), 64, 64)
+        .unwrap();
+
+    // The camera is ten metres above the floor; focus there with a very
+    // wide opening. The picture should not change.
+    let mut focused = view;
+    focused.lens = Some(corrode_core::camera::ThinLens {
+        aperture_radius_m: 0.5,
+        focus_distance_m: 9.99,
+    });
+    let with_lens = renderer
+        .render_frame(&uploaded, &focused, &measured(), 64, 64)
+        .unwrap();
+    let worst = sharp
+        .rgba
+        .iter()
+        .zip(&with_lens.rgba)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(worst <= 3, "in-focus picture changed by {worst}");
+
+    // Focused far too close, the square's edges smear.
+    let mut defocused = view;
+    defocused.lens = Some(corrode_core::camera::ThinLens {
+        aperture_radius_m: 0.5,
+        focus_distance_m: 2.0,
+    });
+    let blurred = renderer
+        .render_frame(&uploaded, &defocused, &measured(), 64, 64)
+        .unwrap();
+    assert!(blurred.pixel(32, 32)[0] > sharp.pixel(32, 32)[0] + 20);
 }
 
 /// Compare a frame with a stored picture, allowing for the small differences

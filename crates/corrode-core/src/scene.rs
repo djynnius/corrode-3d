@@ -3,6 +3,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
+use crate::camera::ThinLens;
+
 /// One corner of a triangle.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -379,6 +381,9 @@ pub struct View {
     pub position: Vec3,
     pub rotation: Quat,
     pub projection: Projection,
+    /// The lens opening and focus, for depth of field. `None` is a pinhole:
+    /// everything is sharp.
+    pub lens: Option<ThinLens>,
 }
 
 impl View {
@@ -574,6 +579,7 @@ impl Scene {
             position,
             rotation,
             projection: camera.projection,
+            lens: None,
         })
     }
 
@@ -583,8 +589,12 @@ impl Scene {
     /// Returns `None` if the scene has no meshes.
     pub fn framing_view(&self, aspect: f32) -> Option<View> {
         // A 50 mm lens on a full-frame camera.
-        const YFOV: f32 = 0.471;
+        self.framing_view_with(aspect, 0.471)
+    }
 
+    /// Like [`Scene::framing_view`], with a vertical field of view in
+    /// radians of your choosing: a longer lens stands further back.
+    pub fn framing_view_with(&self, aspect: f32, yfov: f32) -> Option<View> {
         let bounds = self.bounds()?;
         let center = bounds.center();
         let radius = bounds.radius().max(1e-4);
@@ -593,7 +603,7 @@ impl Scene {
         let direction = Vec3::new(0.45, 0.35, 1.0).normalize();
         let rotation = rotation_looking_along(-direction, Vec3::Y);
         let (right, up) = (rotation * Vec3::X, rotation * Vec3::Y);
-        let tan_y = (YFOV * 0.5).tan();
+        let tan_y = (yfov * 0.5).tan();
         let tan_x = tan_y * aspect;
 
         // Back the camera away until every corner of the scene's box is
@@ -615,9 +625,10 @@ impl Scene {
             position: center + direction * distance,
             rotation,
             projection: Projection::Perspective {
-                yfov: YFOV,
+                yfov,
                 znear: ((distance - nearest) * 0.5).max(radius * 1e-3),
             },
+            lens: None,
         })
     }
 
@@ -834,6 +845,7 @@ mod tests {
                 yfov: 1.0,
                 znear: 0.5,
             },
+            lens: None,
         };
         let depth = |view: &View, z: f32| {
             let clip = view.projection_matrix(1.5) * Vec4::new(0.0, 0.0, z, 1.0);

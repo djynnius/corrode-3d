@@ -4,10 +4,11 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 1, first frame.** Corrode reads glTF files and renders
-stills of them from the command line, with no display needed. The viewer
-shows a scene but has no controls yet. Film cameras, physical light units and
-colour management come next.
+**Status: milestone 2, physical camera and light.** Corrode reads glTF files
+and renders stills of them from the command line, with no display needed,
+through a real camera: a filmback, a lens with depth of field, exposure from
+stop, shutter and ISO, and ACES colour. The viewer shows a scene but has no
+controls yet. Scene authoring by agents comes next.
 
 ## Install
 
@@ -52,6 +53,31 @@ corrode render --demo -o demo.png            # a small built-in scene
 corrode-view scene.glb                       # look at it in a window
 ```
 
+### The camera
+
+```sh
+corrode filmbacks                            # formats known by name
+corrode render scene.glb -o still.png \
+    --filmback super-35 --focal-length 35 \
+    --t-stop 2.8 --focus-on "Hero" \
+    --iso 800 --shutter-angle 180 --fps 24
+```
+
+- `--filmback` takes a name or a size in millimetres (`27.99x19.22`). The
+  picture uses the largest area of its shape that fits on the filmback, so
+  field of view matches a real lens on that camera.
+- `--focal-length` replaces the field of view of the scene's camera.
+- A stop (`--f-stop`, or `--t-stop`) with a focus (`--focus-distance` in
+  metres, or `--focus-on` an object by name) turns on depth of field.
+- `--iso` exposes the picture as a camera would, from the T-stop, shutter and
+  ISO, for scenes lit in real units. Without it, scene values are used as
+  they are, and `--exposure` adjusts in stops either way.
+- `--display srgb|rec709` and `--tone-mapping aces|neutral|none` choose how
+  the picture is encoded. The default is the ACES 1.3 SDR look for sRGB.
+
+The JSON report gives the lens, field of view, depth of field limits and
+exposure value that were used.
+
 Add `--json` to any command for output that a program or agent can read. On
 failure the JSON is `{"error": "..."}` and the exit code is 1.
 
@@ -62,9 +88,17 @@ failure the JSON is `{"error": "..."}` and the exit code is 1.
 - Directional, point and spot lights in lux and candela, as glTF defines them.
 - Shadows from the brightest directional light.
 - A soft sky standing in for image-based lighting.
-- 4x multisampling, and the Khronos PBR Neutral tone curve.
+- Lighting worked out in ACEScg; the full ACES 1.3 output transform (RRT and
+  ODT) for sRGB and Rec.709 displays, checked against OpenColorIO to within
+  one 8-bit step. Khronos PBR Neutral is there as an alternative.
+- Depth of field from a thin lens, rendered by averaging views from across
+  the lens opening; blur size is tested against the lens formula.
+- Exposure by ISO 12232 saturation-based sensitivity.
+- 4x multisampling.
 
-Not yet: animation and skinning (files show their rest pose), image-based
+Not yet: named camera models (give the sensor size instead), anamorphic
+lenses, focus breathing and lens distortion, motion blur, area lights, HDR
+(PQ) and P3 displays, auto-exposure, animation and skinning (files show their rest pose), image-based
 lighting, shadows from point and spot lights, and any glTF extension beyond
 `KHR_lights_punctual` and `KHR_materials_emissive_strength`.
 

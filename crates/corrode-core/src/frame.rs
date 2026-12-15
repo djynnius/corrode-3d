@@ -3,13 +3,17 @@
 use std::fmt;
 use std::io::Cursor;
 
-/// A rendered picture: 8 bits per channel, sRGB encoded, rows from the top.
+use crate::color::Display;
+
+/// A rendered picture: 8 bits per channel, rows from the top.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// Red, green, blue and alpha for each pixel, row by row.
     pub rgba: Vec<u8>,
+    /// The display the values are encoded for.
+    pub display: Display,
 }
 
 impl fmt::Debug for Frame {
@@ -48,8 +52,12 @@ impl Frame {
         let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        // Mark the file as sRGB so that viewers show the intended colours.
-        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        // Mark sRGB pictures as such so that viewers show the intended
+        // colours. PNG has no equally well supported way to mark pictures
+        // made for a video monitor, so those are left unmarked.
+        if self.display == Display::Srgb {
+            encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        }
         let mut writer = encoder
             .write_header()
             .map_err(|error| PngError(error.to_string()))?;
@@ -62,7 +70,7 @@ impl Frame {
         Ok(bytes)
     }
 
-    /// Decode a PNG file.
+    /// Decode a PNG file. The picture is taken to be sRGB.
     pub fn from_png(bytes: &[u8]) -> Result<Self, PngError> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -100,6 +108,7 @@ impl Frame {
             width: info.width,
             height: info.height,
             rgba,
+            display: Display::Srgb,
         })
     }
 }
@@ -114,6 +123,7 @@ mod tests {
             width: 3,
             height: 2,
             rgba: (0..24).map(|v| v * 10).collect(),
+            display: Display::Srgb,
         };
         let decoded = Frame::from_png(&frame.to_png().unwrap()).unwrap();
         assert_eq!(decoded, frame);

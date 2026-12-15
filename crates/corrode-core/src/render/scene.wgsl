@@ -1,6 +1,6 @@
 // Preview renderer: metallic-roughness surfaces lit by punctual lights, one
-// shadow map and a soft sky. Output is scene-linear; tone mapping happens in
-// a later pass.
+// shadow map and a soft sky. Output is scene-linear ACEScg; exposure and the
+// view transform happen in a later pass.
 
 const PI: f32 = 3.14159265359;
 const MAX_LIGHTS: u32 = 16u;
@@ -27,6 +27,8 @@ struct Light {
 struct Frame {
     clip_from_world: mat4x4<f32>,
     shadow_from_world: mat4x4<f32>,
+    // Scene files give colours in linear Rec.709; lighting is done in ACEScg.
+    working_from_rec709: mat3x3<f32>,
     camera_position: vec3<f32>,
     light_count: u32,
     sky: vec3<f32>,
@@ -162,10 +164,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loc
     let uv_dx = dpdx(in.uv);
     let uv_dy = dpdy(in.uv);
 
-    let base = material.base_color * in.color * base_sample;
-    if (base.a < material.alpha_cutoff) {
+    let authored = material.base_color * in.color * base_sample;
+    if (authored.a < material.alpha_cutoff) {
         discard;
     }
+    let base = vec4<f32>(frame.working_from_rec709 * authored.rgb, authored.a);
 
     var normal = normalize(in.world_normal);
     if (!front_facing) {
@@ -257,7 +260,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loc
     color += occlusion * (diffuse_color * diffuse_surround
         + environment_reflectance(f0, roughness, n_dot_v) * specular_surround);
 
-    color += material.emissive * emissive_sample.rgb;
+    color += frame.working_from_rec709 * (material.emissive * emissive_sample.rgb);
 
     return vec4<f32>(color, base.a);
 }

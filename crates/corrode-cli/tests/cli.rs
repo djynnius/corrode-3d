@@ -215,3 +215,109 @@ fn an_unknown_camera_lists_the_ones_there_are() {
     assert!(error.contains("tele") && error.contains("wide"), "{error}");
     assert!(!folder.join("never.png").exists());
 }
+
+#[test]
+fn lists_filmbacks() {
+    let output = corrode(&["filmbacks", "--json"]);
+    assert!(output.status.success());
+    let report = json(&output);
+    let filmbacks = report["filmbacks"].as_array().unwrap();
+    let full_frame = filmbacks
+        .iter()
+        .find(|entry| entry["name"] == "full-frame")
+        .unwrap();
+    assert_eq!(full_frame["width_mm"], 36.0);
+    assert_eq!(full_frame["height_mm"], 24.0);
+    assert_eq!(full_frame["default"], true);
+}
+
+#[test]
+fn reports_the_lens_focus_and_exposure_it_used() {
+    if !can_render() {
+        return;
+    }
+    let folder = scratch("camera");
+    let picture = folder.join("camera.png");
+    let output = corrode(&[
+        "render",
+        "--demo",
+        "--output",
+        picture.to_str().unwrap(),
+        "--width",
+        "192",
+        "--height",
+        "80",
+        "--filmback",
+        "full-frame",
+        "--focal-length",
+        "50",
+        "--f-stop",
+        "2.8",
+        "--focus-distance",
+        "3",
+        "--iso",
+        "100",
+        "--fps",
+        "25",
+        "--dof-samples",
+        "8",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(&output);
+    let close = |value: &Value, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-3;
+
+    // A 2.4:1 picture uses the full width of the sensor and 15 mm of height.
+    let lens = &report["camera"]["lens"];
+    assert!(close(&lens["picture_area_mm"][1], 15.0));
+    assert!(close(&lens["horizontal_fov_degrees"], 39.5978));
+
+    // Depth of field for the circle of confusion it reports (diagonal / 1500).
+    let focus = &report["camera"]["focus"];
+    assert!(close(&focus["circle_of_confusion_mm"], 0.028844));
+    assert!(close(&focus["near_m"], 2.7390));
+    assert!(close(&focus["far_m"], 3.3166));
+    assert_eq!(focus["lens_samples"], 8);
+
+    // f/2.8 at 1/50 s and ISO 100.
+    let exposure = &report["exposure"];
+    assert_eq!(exposure["mode"], "physical");
+    assert!(close(&exposure["shutter_seconds"], 0.02));
+    assert!(close(&exposure["ev100"], (2.8_f64 * 2.8 * 50.0).log2()));
+    assert_eq!(report["tone_mapping"], "aces");
+    assert_eq!(report["display"], "srgb");
+}
+
+#[test]
+fn camera_settings_that_do_not_add_up_are_refused() {
+    let folder = scratch("refused");
+    let picture = folder.join("refused.png");
+    let picture = picture.to_str().unwrap();
+    for (arguments, expected) in [
+        (vec!["--iso", "800"], "--t-stop"),
+        (vec!["--filmback", "imaxx"], "super-35"),
+        (
+            vec![
+                "--focal-length",
+                "50",
+                "--f-stop",
+                "2",
+                "--focus-distance",
+                "0.04",
+            ],
+            "cannot focus as close",
+        ),
+    ] {
+        let mut all = vec!["render", "--demo", "--output", picture, "--json"];
+        all.extend(arguments);
+        let output = corrode(&all);
+        assert!(!output.status.success());
+        let error = json(&output)["error"].as_str().unwrap().to_owned();
+        assert!(error.contains(expected), "{error}");
+    }
+    assert!(!std::path::Path::new(picture).exists());
+}

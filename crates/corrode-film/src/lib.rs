@@ -1,6 +1,6 @@
 //! Film concepts on top of the Corrode 3D engine.
 
-pub mod filmback;
+pub mod filmbacks;
 
+pub use corrode_core::camera::{ExposureSettings, Filmback, Focus};
 pub use corrode_core::time::FrameRate;
-pub use filmback::Filmback;
