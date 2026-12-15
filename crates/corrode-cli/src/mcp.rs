@@ -30,7 +30,8 @@ move). Start with corrode_example or corrode_schema to learn the format, write o
 yourself, then use corrode_validate to check it, corrode_shot to see or measure one shot, and \
 corrode_compare to put a shot next to its storyboard panel or reference still. \
 corrode_shotlist_images, corrode_shotlist_data and corrode_shotlist_video turn storyboards, tables \
-and existing films into shot stubs for you to fill in. Lengths are metres, +Y is up, and people \
+and existing films into shot stubs for you to fill in. corrode_notes gives what people said about \
+the shots in the viewer. Lengths are metres, +Y is up, and people \
 and things face +Z.";
 
 #[derive(Clone, Copy)]
@@ -413,6 +414,23 @@ const TOOLS: &[Tool] = &[
                 "render",
                 Kind::Text,
                 "Folder to render a still of each touched shot into.",
+            ),
+        ],
+        writes: Writes::Nothing,
+        size: &[],
+    },
+    Tool {
+        name: "corrode_notes",
+        about: "The notes people have given on the project's shots while watching it in the viewer: which shot, which frame of it, and what they said. Change the project to suit, then mark each note done.",
+        command: &["notes"],
+        fields: &[
+            PROJECT,
+            may("shot", Kind::Text, "Only notes on this shot."),
+            may("all", Kind::Flag, "Also give notes already dealt with."),
+            may(
+                "done",
+                Kind::Whole,
+                "Mark the note of this number as dealt with.",
             ),
         ],
         writes: Writes::Nothing,

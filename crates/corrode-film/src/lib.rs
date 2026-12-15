@@ -11,6 +11,7 @@ pub mod figure;
 pub mod filmbacks;
 pub mod fixtures;
 pub mod matching;
+pub mod notes;
 pub mod panels;
 pub mod plan;
 pub mod project;

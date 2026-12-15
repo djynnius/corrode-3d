@@ -2446,3 +2446,33 @@ fn usd_files_are_inspected_rendered_and_put_on_sets() {
     }
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn notes_are_added_listed_and_marked_done() {
+    let project = example_project("notes", |_| {});
+    let path = project.to_str().unwrap();
+    let notes = |more: &[&str]| corrode(&[&["notes", path, "--json"], more].concat());
+    assert_eq!(json(&notes(&[]))["open"], 0);
+    let report = json(&notes(&[
+        "--shot",
+        "1B",
+        "--add",
+        "Hold longer",
+        "--frame",
+        "6",
+    ]));
+    assert_eq!(report["notes"][0]["number"], 1);
+    assert_eq!(report["notes"][0]["frame"], 6);
+    assert!(report["notes"][0]["timecode"].is_string());
+    notes(&["--shot", "1A", "--add", "Too dark"]);
+    assert!(!notes(&["--shot", "9Z", "--add", "x"]).status.success());
+    assert!(!notes(&["--done", "7"]).status.success());
+
+    let report = json(&notes(&["--done", "1"]));
+    assert_eq!(report["open"], 1);
+    assert_eq!(report["notes"][0]["shot"], "1A");
+    let all = json(&notes(&["--all"]));
+    assert_eq!(all["notes"].as_array().unwrap().len(), 2);
+    assert_eq!(all["notes"][0]["done"], true);
+    std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
+}

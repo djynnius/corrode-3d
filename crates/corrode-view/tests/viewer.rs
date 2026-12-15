@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use corrode_core::frame::Frame;
 use corrode_core::gpu::{self, Gpu};
 use corrode_core::scene::Scene;
+use corrode_film::notes::Notes;
 use corrode_film::project::{EXAMPLE, Project};
 use corrode_view::hud::Layout;
 use corrode_view::player::{Action, Files, Player};
@@ -237,4 +238,170 @@ fn a_single_scene_fills_the_room_it_has() {
     let mut empty = Player::scene(Scene::default());
     let card = snapshot(&gpu, &mut empty, 320, 240, 0).unwrap();
     assert_eq!(card.pixel(160, 100), [40, 40, 44, 255]);
+}
+
+#[test]
+fn notes_are_written_on_a_frame_kept_beside_the_project_and_shown() {
+    let folder = std::env::temp_dir().join(format!("corrode-view-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("film.json");
+    std::fs::write(&path, EXAMPLE).unwrap();
+
+    let mut player = corrode_view::open(&path).unwrap();
+    player.seek_shot("1B").unwrap();
+    player.seek(player.frame() + 7);
+    let quiet = open_gpu().map(|gpu| snapshot(&gpu, &mut player, 960, 540, 0).unwrap());
+    player.act(Action::Note);
+    assert!(player.is_writing());
+    player.type_text("Hold thiss");
+    player.erase();
+    player.type_text("\r");
+    // Someone else adds one meanwhile; neither is lost.
+    let notes_path = Notes::path_for(&path);
+    let mut others = Notes::default();
+    others.add("1A", 0, "Too dark");
+    others.save(&notes_path).unwrap();
+    player.confirm();
+    assert!(!player.is_asking());
+
+    let notes = Notes::load(&notes_path).unwrap().notes;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        (
+            notes[1].number,
+            notes[1].shot.as_str(),
+            notes[1].frame,
+            notes[1].text.as_str()
+        ),
+        (2, "1B", 7, "Hold this")
+    );
+    let readout = player.readout();
+    assert_eq!(readout.card.unwrap().lines, ["F7  Hold this"]);
+    assert_eq!(readout.marks, [0, player.frame()]);
+
+    // An empty note is not kept, nor one that was dropped.
+    player.act(Action::Note);
+    player.confirm();
+    player.act(Action::Note);
+    player.type_text("no");
+    player.cancel();
+    assert_eq!(Notes::load(&notes_path).unwrap().notes.len(), 2);
+
+    if let Some(quiet) = quiet {
+        let gpu = open_gpu().unwrap();
+        let noted = snapshot(&gpu, &mut player, 960, 540, 0).unwrap();
+        assert!(how_different(&quiet, &noted) > 1.0);
+    }
+
+    // Opened again the note is there, until it is marked done.
+    let mut again = corrode_view::open(&path).unwrap();
+    again.seek_shot("1B").unwrap();
+    assert!(again.readout().card.is_some());
+    let mut notes = Notes::load(&notes_path).unwrap();
+    notes.mark(&[2], true).unwrap();
+    notes.save(&notes_path).unwrap();
+    let mut again = corrode_view::open(&path).unwrap();
+    again.seek_shot("1B").unwrap();
+    assert!(again.readout().card.is_none());
+
+    // The example has nowhere to keep one, and says so.
+    let mut example = corrode_view::example();
+    example.act(Action::Note);
+    assert!(!example.is_asking());
+    assert!(example.readout().note.contains("project file"));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_file_is_chosen_from_the_list_beside_the_project() {
+    let folder = std::env::temp_dir().join(format!("corrode-view-files-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["a.json", "b.json"] {
+        std::fs::write(folder.join(name), EXAMPLE).unwrap();
+    }
+    let mut player = corrode_view::open(&folder.join("a.json")).unwrap();
+    player.act(Action::Open);
+    let card = player.card().unwrap();
+    assert_eq!(card.lines, ["../", "a.json", "b.json"]);
+    player.press_line(2);
+    let wanted = player.take_wanted().unwrap();
+    assert!(wanted.ends_with("b.json"));
+    assert!(player.take_wanted().is_none());
+    assert!(corrode_view::open(&wanted).is_ok());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_film_reference_plays_along_with_its_shot() {
+    let Some(gpu) = open_gpu() else { return };
+    let folder = std::env::temp_dir().join(format!("corrode-view-clip-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    // One second each of red, green and blue.
+    let colour = |name: &str| format!("color=c={name}:s=160x68:r=24:d=1");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error"])
+        .args(["-f", "lavfi", "-i", &colour("red")])
+        .args(["-f", "lavfi", "-i", &colour("lime")])
+        .args(["-f", "lavfi", "-i", &colour("blue")])
+        .args([
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(folder.join("ref.mp4"))
+        .output();
+    if !made.is_ok_and(|made| made.status.success()) {
+        eprintln!("skipped: ffmpeg is not on this machine");
+        return;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+    let shots = &mut value["sequences"][0]["scenes"][0]["shots"];
+    for (shot, reference) in [
+        // Starts with the film.
+        (0, serde_json::json!({ "file": "ref.mp4" })),
+        // The middle of the film at the middle of the shot.
+        (1, serde_json::json!({ "file": "ref.mp4", "time_s": 1.5 })),
+    ] {
+        let shot = shots[shot].as_object_mut().unwrap();
+        shot.remove("seconds");
+        shot.insert("frames".into(), 96.into());
+        shot.insert("references".into(), serde_json::json!([reference]));
+    }
+    let path = folder.join("film.json");
+    std::fs::write(&path, value.to_string()).unwrap();
+    let mut player = corrode_view::open(&path).unwrap();
+    player.hud = false;
+    player.set_overlay(1.0);
+    let mut colour_at = |frame: u64| {
+        player.seek(frame);
+        let picture = snapshot(&gpu, &mut player, 239, 100, 0).unwrap();
+        let [r, g, b] = mean(&picture, 100, 40, 20, 20);
+        if r > 200.0 && g < 60.0 && b < 60.0 {
+            "red"
+        } else if g > 200.0 && r < 60.0 && b < 60.0 {
+            "green"
+        } else if b > 200.0 && r < 60.0 && g < 60.0 {
+            "blue"
+        } else {
+            "other"
+        }
+    };
+    // Forwards, back, and past the film's end, where its last frame holds.
+    let found: Vec<_> = [0, 23, 24, 47, 48, 47, 2, 71, 95]
+        .map(&mut colour_at)
+        .into();
+    assert_eq!(
+        found,
+        [
+            "red", "red", "green", "green", "blue", "green", "red", "blue", "blue"
+        ]
+    );
+    // Straight to a moment past the end. The second shot's first frame is
+    // half a second before the film's.
+    let found: Vec<_> = [96 + 90, 96, 96 + 35, 96 + 37, 96 + 59, 96 + 61]
+        .map(&mut colour_at)
+        .into();
+    assert_eq!(found, ["blue", "red", "red", "green", "green", "blue"]);
+    std::fs::remove_dir_all(folder).unwrap();
 }

@@ -4,8 +4,8 @@
 //! the place on the timeline, the camera being looked through and what is
 //! switched on, and says what picture each moment needs.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use corrode_core::frame::Frame;
@@ -13,10 +13,14 @@ use corrode_core::glam::{Quat, Vec3};
 use corrode_core::grade::Lut;
 use corrode_core::render::{Exposure, RenderSettings};
 use corrode_core::scene::{Projection, Scene, View};
+use corrode_film::notes::{Note, Notes};
 use corrode_film::project::{Project, Shot};
 use corrode_film::query;
 use corrode_film::solve::{Gate, ShotCamera};
 use corrode_film::stage::{self, Stage};
+
+use crate::clip::{Clip, is_film};
+use crate::picker::Picker;
 
 /// Where the files a project names are read from.
 pub enum Files {
@@ -37,6 +41,8 @@ impl Files {
             }
             Self::Held(held) => held
                 .get(name)
+                // Files picked one by one come without their folders.
+                .or_else(|| held.get(name.rsplit(['/', '\\']).next()?))
                 .cloned()
                 .ok_or_else(|| format!("the file {name} was not loaded")),
         }
@@ -65,6 +71,40 @@ pub enum Action {
     Renderer,
     /// Show or hide everything but the picture.
     Hud,
+    /// Write a note on the frame being shown.
+    Note,
+    /// Choose a file to open.
+    Open,
+}
+
+/// Where notes are kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// They cannot be: the film did not come from a file.
+    Nowhere,
+    File(PathBuf),
+    /// By the page the viewer is on: see [`Player::take_notes`].
+    Page,
+}
+
+/// What is open over the picture and takes what is typed.
+enum Panel {
+    Files(Picker),
+    Writing {
+        slot: usize,
+        frame: u32,
+        text: String,
+    },
+}
+
+/// Words in a box over the picture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Card {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// The line picked out, in a list to choose from.
+    pub chosen: Option<usize>,
+    pub help: &'static str,
 }
 
 /// A camera that circles a point, for looking around a set.
@@ -176,6 +216,9 @@ pub struct Readout {
     pub overlay: Option<u32>,
     pub has_reference: bool,
     pub reference_renderer: bool,
+    /// Frames of the film with notes still to deal with.
+    pub marks: Vec<u64>,
+    pub card: Option<Card>,
 }
 
 struct Slot {
@@ -200,8 +243,14 @@ struct Film {
     blocks: Vec<Block>,
     stages: HashMap<String, Result<Stage, String>>,
     open: Option<Open>,
-    /// The picture to compare each shot with, found on first need.
-    references: HashMap<usize, Option<Arc<Frame>>>,
+    /// The still picture to compare each shot with, found on first need.
+    stills: HashMap<usize, Option<Arc<Frame>>>,
+    /// The film the shot being looked at is compared with, by its slot.
+    clip: Option<(usize, Clip)>,
+    /// Shots whose film turned out not to be readable.
+    unreadable: HashSet<usize>,
+    notes: Notes,
+    keep: Keep,
     /// The show LUT, until the screen has taken it.
     lut: Option<Lut>,
 }
@@ -226,8 +275,8 @@ impl Film {
 
     /// The first picture among a shot's references, or failing that its
     /// scene's.
-    fn reference(&mut self, slot: usize) -> Option<Arc<Frame>> {
-        if !self.references.contains_key(&slot) {
+    fn still(&mut self, slot: usize) -> Option<Arc<Frame>> {
+        if !self.stills.contains_key(&slot) {
             let [sequence, scene, _] = self.slots[slot].path;
             let scene = &self.project.sequences[sequence].scenes[scene];
             let found = self
@@ -240,9 +289,89 @@ impl Film {
                     Frame::decode(&bytes).ok()
                 })
                 .map(Arc::new);
-            self.references.insert(slot, found);
+            self.stills.insert(slot, found);
         }
-        self.references[&slot].clone()
+        self.stills[&slot].clone()
+    }
+
+    /// The first film among a shot's references, or failing that its
+    /// scene's, and where in it the shot's first frame is, in seconds.
+    ///
+    /// A reference's `time_s` is the moment that matters, and that goes
+    /// with the middle of the shot. Without one the film and the shot
+    /// start together.
+    fn film_of(&self, slot: usize) -> Option<(PathBuf, f64)> {
+        let Files::Folder(folder) = &self.files else {
+            return None;
+        };
+        if self.unreadable.contains(&slot) {
+            return None;
+        }
+        let [sequence, scene, _] = self.slots[slot].path;
+        let scene = &self.project.sequences[sequence].scenes[scene];
+        let half = f64::from(self.slots[slot].frames) / 2.0 / self.project.frame_rate().as_f64();
+        self.shot(slot)
+            .references
+            .iter()
+            .chain(&scene.references)
+            .filter(|reference| is_film(&reference.file))
+            .map(|reference| {
+                let start = reference.time_s.map_or(0.0, |moment| moment - half);
+                (folder.join(&reference.file), start)
+            })
+            .find(|(path, _)| path.is_file())
+    }
+
+    fn has_reference(&mut self, slot: usize) -> bool {
+        self.film_of(slot).is_some() || self.still(slot).is_some()
+    }
+
+    /// What to compare a frame of a shot with: the same moment of its film,
+    /// or its still. The number changes with the picture.
+    fn reference(&mut self, slot: usize, local: u64) -> Option<(u64, Arc<Frame>)> {
+        if let Some((path, start)) = self.film_of(slot) {
+            let rate = self.project.frame_rate();
+            if self.clip.as_ref().is_none_or(|(of, _)| *of != slot) {
+                self.clip = Some((slot, Clip::new(path, (rate.frames(), rate.seconds()))));
+            }
+            let (_, clip) = self.clip.as_mut().expect("just made");
+            let first = (start * rate.as_f64()).round() as i64;
+            let number = first.saturating_add_unsigned(local).max(0) as u64;
+            if let Some((number, frame)) = clip.frame(number) {
+                return Some((((slot as u64 + 1) << 32) | number, frame));
+            }
+            log::warn!("a film could not be read (it needs ffmpeg)");
+            self.clip = None;
+            self.unreadable.insert(slot);
+        }
+        Some((slot as u64, self.still(slot)?))
+    }
+
+    /// The notes still to deal with, with the slot of the shot each is on.
+    fn open_notes(&self) -> impl Iterator<Item = (usize, &Note)> {
+        self.notes
+            .notes
+            .iter()
+            .filter(|note| !note.done)
+            .filter_map(|note| {
+                let slot = self.blocks.iter().position(|block| block.id == note.shot)?;
+                Some((slot, note))
+            })
+    }
+
+    /// Add a note and keep it.
+    fn note(&mut self, slot: usize, frame: u32, text: &str) -> Result<(), String> {
+        let shot = self.blocks[slot].id.clone();
+        if let Keep::File(path) = &self.keep {
+            // Someone may have marked notes done since they were read.
+            let mut notes = Notes::load(path)?;
+            notes.add(&shot, frame, text);
+            notes.save(path)?;
+            self.notes = notes;
+        } else {
+            self.notes.add(&shot, frame, text);
+        }
+        Ok(())
     }
 
     /// Make ready to show a frame: build the set if this is the first
@@ -328,6 +457,13 @@ pub struct Player {
     version: u64,
     /// The view last drawn, which looking around starts from.
     last_view: Option<(View, f32)>,
+    panel: Option<Panel>,
+    /// The folder to choose files from at first.
+    pub home: PathBuf,
+    /// Something to say until the next thing is done.
+    message: Option<String>,
+    wanted: Option<PathBuf>,
+    notes_changed: bool,
 }
 
 impl Player {
@@ -345,6 +481,11 @@ impl Player {
             hud: true,
             version: 0,
             last_view: None,
+            panel: None,
+            home: ".".into(),
+            message: None,
+            wanted: None,
+            notes_changed: false,
         }
     }
 
@@ -405,10 +546,150 @@ impl Player {
                 blocks,
                 stages: HashMap::new(),
                 open: None,
-                references: HashMap::new(),
+                stills: HashMap::new(),
+                clip: None,
+                unreadable: HashSet::new(),
+                notes: Notes::default(),
+                keep: Keep::Nowhere,
             })),
             total,
         )
+    }
+
+    /// Say where notes are kept, with those there already.
+    pub fn keep_notes(&mut self, keep: Keep, notes: Notes) {
+        if let Content::Film(film) = &mut self.content {
+            film.keep = keep;
+            film.notes = notes;
+        }
+    }
+
+    /// The notes, if any were added since this was last asked and it is
+    /// for the page to keep them.
+    pub fn take_notes(&mut self) -> Option<&Notes> {
+        match &self.content {
+            Content::Film(film) if film.keep == Keep::Page => {
+                std::mem::take(&mut self.notes_changed).then_some(&film.notes)
+            }
+            _ => None,
+        }
+    }
+
+    /// The file chosen to be opened next, once.
+    pub fn take_wanted(&mut self) -> Option<PathBuf> {
+        self.wanted.take()
+    }
+
+    /// Show something to whoever is watching until they do the next thing.
+    pub fn say(&mut self, message: String) {
+        self.message = Some(message);
+    }
+
+    /// Whether what is typed goes to a list or a note, not to the film.
+    pub fn is_asking(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// Whether a note is being written.
+    pub fn is_writing(&self) -> bool {
+        matches!(self.panel, Some(Panel::Writing { .. }))
+    }
+
+    pub fn type_text(&mut self, typed: &str) {
+        if let Some(Panel::Writing { text, .. }) = &mut self.panel {
+            text.extend(typed.chars().filter(|letter| !letter.is_control()));
+        }
+    }
+
+    pub fn erase(&mut self) {
+        if let Some(Panel::Writing { text, .. }) = &mut self.panel {
+            text.pop();
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.panel = None;
+    }
+
+    /// Go down the list that is open, or up it.
+    pub fn step_list(&mut self, by: i32) {
+        if let Some(Panel::Files(picker)) = &mut self.panel {
+            picker.step(by);
+        }
+    }
+
+    /// Press a line of the list that is open.
+    pub fn press_line(&mut self, line: usize) {
+        if let Some(Panel::Files(picker)) = &mut self.panel {
+            picker.choose(line);
+            self.confirm();
+        }
+    }
+
+    /// Keep the note, or open what is chosen.
+    pub fn confirm(&mut self) {
+        match self.panel.take() {
+            Some(Panel::Files(mut picker)) => {
+                self.wanted = picker.open();
+                if self.wanted.is_none() {
+                    self.panel = Some(Panel::Files(picker));
+                }
+            }
+            Some(Panel::Writing { slot, frame, text }) => {
+                let Content::Film(film) = &mut self.content else {
+                    return;
+                };
+                if text.trim().is_empty() {
+                    return;
+                }
+                match film.note(slot, frame, &text) {
+                    Ok(()) => self.notes_changed = true,
+                    Err(problem) => {
+                        // Do not lose what was written.
+                        self.message = Some(problem);
+                        self.panel = Some(Panel::Writing { slot, frame, text });
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// What to write over the picture, if anything.
+    pub fn card(&self) -> Option<Card> {
+        match &self.panel {
+            Some(Panel::Files(picker)) => Some(Card {
+                title: picker.title(),
+                lines: picker.lines(),
+                chosen: Some(picker.chosen()),
+                help: "ENTER OPENS, ESC CLOSES",
+            }),
+            Some(Panel::Writing { slot, frame, text }) => Some(Card {
+                title: format!("NOTE ON {} AT FRAME {frame}", self.blocks()[*slot].id),
+                lines: vec![format!("{text}_")],
+                chosen: None,
+                help: "ENTER KEEPS IT, ESC DROPS IT",
+            }),
+            None => {
+                let Content::Film(film) = &self.content else {
+                    return None;
+                };
+                if self.playing.is_some() || film.slots.is_empty() {
+                    return None;
+                }
+                let here = film.slot_at(self.frame);
+                let lines: Vec<String> = film
+                    .open_notes()
+                    .filter(|(slot, _)| *slot == here)
+                    .map(|(_, note)| format!("F{}  {}", note.frame, note.text))
+                    .collect();
+                (!lines.is_empty()).then(|| Card {
+                    title: format!("NOTES ON {}", film.blocks[here].id),
+                    lines,
+                    ..Card::default()
+                })
+            }
+        }
     }
 
     /// Look at a single scene.
@@ -528,6 +809,7 @@ impl Player {
 
     pub fn act(&mut self, action: Action) {
         let block = self.block_at(self.frame);
+        self.message = None;
         match action {
             Action::PlayPause => {
                 if self.playing.take().is_none() && self.total > 1 {
@@ -607,6 +889,31 @@ impl Player {
             }
             Action::Renderer => self.reference_renderer = !self.reference_renderer,
             Action::Hud => self.hud = !self.hud,
+            Action::Note => {
+                let Content::Film(film) = &self.content else {
+                    return;
+                };
+                if film.slots.is_empty() {
+                    return;
+                }
+                if film.keep == Keep::Nowhere {
+                    self.message = Some("open a project file to keep notes on it".into());
+                    return;
+                }
+                let slot = film.slot_at(self.frame);
+                self.playing = None;
+                self.hud = true;
+                self.panel = Some(Panel::Writing {
+                    slot,
+                    frame: (self.frame - film.slots[slot].start) as u32,
+                    text: String::new(),
+                });
+            }
+            Action::Open => {
+                self.playing = None;
+                self.hud = true;
+                self.panel = Some(Panel::Files(Picker::new(Path::new(&self.home))));
+            }
         }
     }
 
@@ -653,8 +960,9 @@ impl Player {
             // Its reference is already the picture.
             return None;
         }
-        let picture = film.reference(slot)?;
-        Some((slot as u64, picture, self.opacity))
+        let local = self.frame - film.slots[slot].start;
+        let (key, picture) = film.reference(slot, local)?;
+        Some((key, picture, self.opacity))
     }
 
     /// What to show for the frame the player is at, in a picture `aspect`
@@ -677,9 +985,15 @@ impl Player {
                 let open = film.open.as_ref().expect("just opened");
                 let Ok(camera) = &open.camera else {
                     let stub = film.shot(slot).is_stub();
+                    let found = if stub {
+                        film.reference(slot, local)
+                    } else {
+                        None
+                    };
+                    let (key, picture) = found.unzip();
                     return Look::Card {
-                        picture: if stub { film.reference(slot) } else { None },
-                        key: slot as u64,
+                        picture,
+                        key: key.unwrap_or(slot as u64),
                     };
                 };
                 let shot = film.shot(slot);
@@ -758,6 +1072,7 @@ impl Player {
             playing: self.playing.is_some(),
             free: self.free.is_some(),
             reference_renderer: self.reference_renderer,
+            card: self.card(),
             ..Readout::default()
         };
         match &mut self.content {
@@ -796,7 +1111,14 @@ impl Player {
                     None => {}
                 }
                 let stub = shot.is_stub();
-                readout.has_reference = !stub && film.reference(slot).is_some();
+                readout.marks = film
+                    .open_notes()
+                    .map(|(slot, note)| {
+                        let slot = &film.slots[slot];
+                        slot.start + u64::from(note.frame.min(slot.frames.saturating_sub(1)))
+                    })
+                    .collect();
+                readout.has_reference = !stub && film.has_reference(slot);
                 if self.overlay && readout.has_reference {
                     readout.overlay = Some((self.opacity * 100.0).round() as u32);
                 }
@@ -811,6 +1133,9 @@ impl Player {
                     "WHOLE SCENE".into()
                 };
             }
+        }
+        if let Some(message) = &self.message {
+            readout.note = message.clone();
         }
         readout
     }

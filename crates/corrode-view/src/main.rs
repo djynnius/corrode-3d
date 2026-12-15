@@ -15,6 +15,7 @@ Options:
   --overlay AMOUNT  Lay the shot's reference over the picture, 0 to 1
   --free            Start looking around rather than through the shot's camera
   --no-bars         Show only the picture
+  --files           Start with the list of files to open
   --snapshot FILE   Write what the window would show as a PNG and stop.
                     Needs no display.
   --width N         Width of the snapshot (default 1280)
@@ -23,7 +24,8 @@ Options:
   -h, --help        Show this
 
 Keys: space play/stop, left/right frame, up/down shot, home/end,
-C camera, O reference overlay, [ and ] its strength, R renderer, H bars.
+C camera, O reference overlay, [ and ] its strength, R renderer, H bars,
+N write a note on the frame, F list files to open (or drop one on the window).
 Drag to look around, right-drag to slide, wheel to come closer.";
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -32,7 +34,7 @@ fn run() -> Result<(), String> {
 
     let mut file = None;
     let (mut shot, mut frame, mut overlay) = (None, None, None);
-    let (mut free, mut bars) = (false, true);
+    let (mut free, mut bars, mut files) = (false, true, false);
     let mut snapshot = None;
     let (mut width, mut height, mut samples) = (1280_u32, 720_u32, 0_u32);
 
@@ -63,6 +65,7 @@ fn run() -> Result<(), String> {
             "--frame" => frame = Some(number::<u64>(flag, value()?)?),
             "--overlay" => overlay = Some(number::<f32>(flag, value()?)?),
             "--free" => free = true,
+            "--files" => files = true,
             "--no-bars" => bars = false,
             "--snapshot" => snapshot = Some(std::path::PathBuf::from(value()?)),
             "--width" => width = number(flag, value()?)?,
@@ -92,6 +95,9 @@ fn run() -> Result<(), String> {
         player.set_overlay(overlay);
     }
     player.hud = bars;
+    if files {
+        player.act(Action::Open);
+    }
 
     let Some(output) = snapshot else {
         if free {

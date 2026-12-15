@@ -12,6 +12,7 @@ mod fixtures;
 mod inspect;
 mod matchcam;
 mod mcp;
+mod notes;
 mod patch;
 mod reference;
 mod refs;
@@ -135,6 +136,9 @@ enum Command {
     /// sound is not written.
     #[command(verbatim_doc_comment)]
     Patch(patch::PatchArgs),
+    /// List the notes given on a project's shots in the viewer, add one,
+    /// or mark them as dealt with
+    Notes(notes::NotesArgs),
     /// Draw a set from above, with its lights and its shots' cameras
     Plan(PlanArgs),
     /// Make a page for each shot: a still, its lens, stop, focus, camera
@@ -919,6 +923,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Match(args) => done(matchcam::run(&args)),
         Command::Sun(args) => done(sheets::sun(&args)),
         Command::Patch(args) => done(patch::run(&args)),
+        Command::Notes(args) => done(notes::run(&args)),
         Command::Continuity(args) => done(continuity::run(&args)),
         Command::Plan(args) => done(sheets::plan(&args)),
         Command::Sheet(args) => done(sheets::sheets(&args)),

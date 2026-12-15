@@ -7,7 +7,7 @@
 use corrode_core::frame::Frame;
 use corrode_film::burnin::{draw_text, text_width};
 
-use crate::player::{Action, Block, Readout};
+use crate::player::{Action, Block, Card, Readout};
 
 /// A rectangle of pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,13 +63,15 @@ pub struct Layout {
     pub buttons: Vec<Button>,
 }
 
-const BUTTONS: [(&str, Action); 6] = [
+const BUTTONS: [(&str, Action); 8] = [
     ("PREV", Action::PreviousShot),
     ("PLAY", Action::PlayPause),
     ("NEXT", Action::NextShot),
     ("CAM", Action::Camera),
     ("REF", Action::Overlay),
     ("RENDER", Action::Renderer),
+    ("NOTE", Action::Note),
+    ("OPEN", Action::Open),
 ];
 
 /// The largest rectangle of a shape that fits in another, in its middle.
@@ -111,9 +113,9 @@ impl Layout {
         let line = 7 * scale + 2 * margin;
         let button_height = 17 * scale;
         let strip = if timeline { 12 * scale + margin } else { 0 };
-        let bottom_height = strip + line + button_height + margin;
 
-        // Buttons in a row, as wide as their words.
+        // Buttons as wide as their words, in a row or in as many as it
+        // takes.
         let shown: Vec<_> = BUTTONS
             .iter()
             .filter(|(_, action)| {
@@ -124,14 +126,24 @@ impl Layout {
                             | Action::PlayPause
                             | Action::NextShot
                             | Action::Overlay
+                            | Action::Note
                     )
             })
             .collect();
-        let needed: u32 = shown
-            .iter()
-            .map(|(label, _)| text_width(label, scale) + 4 * margin + margin)
-            .sum::<u32>()
-            + margin;
+        let wide = |label: &str| text_width(label, scale) + 4 * margin;
+        let widest = shown.iter().map(|(label, _)| wide(label)).max();
+        let needed = widest.unwrap_or(0) + 2 * margin;
+        // Where each goes: how far along, and in which row.
+        let (mut x, mut row) = (margin, 0);
+        let mut places = Vec::new();
+        for (label, _) in &shown {
+            if x > margin && x + wide(label) + margin > width {
+                (x, row) = (margin, row + 1);
+            }
+            places.push((x, row));
+            x += wide(label) + margin;
+        }
+        let bottom_height = strip + line + (row + 1) * (button_height + margin);
 
         // Too small a window for the bars keeps just the picture.
         if !bars || height < line + bottom_height + 40 || width < needed {
@@ -169,22 +181,18 @@ impl Layout {
             width: width - 2 * margin,
             height: line,
         };
-        let mut x = margin;
         let buttons = shown
             .iter()
-            .map(|&&(label, action)| {
-                let place = Rect {
+            .zip(places)
+            .map(|(&&(label, action), (x, row))| Button {
+                place: Rect {
                     x,
-                    y: words.y + line,
-                    width: text_width(label, scale) + 4 * margin,
+                    y: words.y + line + row * (button_height + margin),
+                    width: wide(label),
                     height: button_height,
-                };
-                x += place.width + margin;
-                Button {
-                    place,
-                    action,
-                    label,
-                }
+                },
+                action,
+                label,
             })
             .collect();
         let room = Rect {
@@ -213,6 +221,44 @@ impl Layout {
         };
         let along = ((x - f64::from(bar.x)) / f64::from(bar.width.max(1))).clamp(0.0, 1.0);
         ((along * total as f64) as u64).min(total.saturating_sub(1))
+    }
+
+    /// Where a card goes: at the foot of the room between the bars. Also
+    /// the first of its lines to show, and how many there is room for.
+    fn card_place(&self, card: &Card) -> Option<(Rect, usize, usize)> {
+        let (top, bottom) = (self.top?, self.bottom?);
+        let margin = 3 * self.scale;
+        let line = 11 * self.scale;
+        let room = bottom.y - top.height;
+        let extra = 1 + u32::from(!card.help.is_empty());
+        let fits = (room.saturating_sub(4 * margin) / line).saturating_sub(extra) as usize;
+        let count = card.lines.len().min(fits);
+        if count == 0 {
+            return None;
+        }
+        let first = card
+            .chosen
+            .map_or(0, |chosen| chosen.saturating_sub(count / 2))
+            .min(card.lines.len() - count);
+        let height = (count as u32 + extra) * line + 2 * margin;
+        let place = Rect {
+            x: margin,
+            y: bottom.y - margin - height,
+            width: self.width - 2 * margin,
+            height,
+        };
+        Some((place, first, count))
+    }
+
+    /// The line of a list at a point. `None` if the point is off the list.
+    pub fn line_at(&self, card: &Card, x: f64, y: f64) -> Option<usize> {
+        let (place, first, count) = self.card_place(card)?;
+        if card.chosen.is_none() || !place.contains(x, y) {
+            return None;
+        }
+        let down = (y as u32).checked_sub(place.y + (3 + 11) * self.scale)?;
+        let line = (down / (11 * self.scale)) as usize;
+        (line < count).then_some(first + line)
     }
 
     /// What is at a point of the window.
@@ -260,6 +306,77 @@ fn fill(frame: &mut Frame, place: Rect, color: [u8; 3]) {
             frame.rgba[at..at + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
         }
     }
+}
+
+/// Text broken into lines that fit a width, between words where it can be.
+fn wrapped(text: &str, scale: u32, width: u32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let fits = fitting(rest, scale, width);
+        if fits.is_empty() {
+            break;
+        }
+        let end = match fits.rfind(' ') {
+            Some(space) if fits.len() < rest.len() && !rest[fits.len()..].starts_with(' ') => {
+                space + 1
+            }
+            _ => fits.len(),
+        };
+        lines.push(rest[..end].trim_end().to_owned());
+        rest = rest[end..].trim_start();
+    }
+    lines
+}
+
+/// Draw words in a box over the picture.
+fn draw_card(frame: &mut Frame, layout: &Layout, card: &Card) {
+    let scale = layout.scale;
+    let margin = 3 * scale;
+    let width = layout.width.saturating_sub(4 * margin);
+    let mut card = card.clone();
+    if card.chosen.is_none() {
+        // Words to read go onto as many lines as they need.
+        card.lines = card
+            .lines
+            .iter()
+            .flat_map(|line| wrapped(line, scale, width))
+            .collect();
+    }
+    let Some((place, first, count)) = layout.card_place(&card) else {
+        return;
+    };
+    fill(frame, place, BAR);
+    let x = i64::from(place.x + margin);
+    let y = |line: usize| place.y + margin + line as u32 * 11 * scale;
+    let title = fitting(&card.title, scale, width);
+    draw_text(frame, x, i64::from(y(0)), scale, title, LIT);
+    // The end of what is being written matters more than its start.
+    let first = if card.chosen.is_none() && !card.help.is_empty() {
+        card.lines.len() - count
+    } else {
+        first
+    };
+    for (row, line) in card.lines[first..first + count].iter().enumerate() {
+        let is_chosen = card.chosen == Some(first + row);
+        if is_chosen {
+            let lit = Rect {
+                y: y(row + 1) - 2 * scale,
+                height: 11 * scale,
+                ..place
+            };
+            fill(frame, lit, BUTTON);
+        }
+        let color = if is_chosen || card.chosen.is_none() {
+            WORDS
+        } else {
+            QUIET
+        };
+        let line = fitting(line, scale, width);
+        draw_text(frame, x, i64::from(y(row + 1)), scale, line, color);
+    }
+    let help = fitting(card.help, scale, width);
+    draw_text(frame, x, i64::from(y(count + 1)), scale, help, QUIET);
 }
 
 /// Text cut short to fit a width.
@@ -342,6 +459,15 @@ pub fn draw(layout: &Layout, readout: &Readout, blocks: &[Block]) -> Frame {
                 );
             }
         }
+        for mark in &readout.marks {
+            let place = Rect {
+                x: across(*mark).min(bar.x + bar.width - 3 * scale),
+                y: bar.y,
+                width: 3 * scale,
+                height: 3 * scale,
+            };
+            fill(&mut frame, place, LIT);
+        }
         let head = Rect {
             x: across(readout.frame).min(bar.x + bar.width - scale),
             y: bar.y.saturating_sub(scale),
@@ -400,6 +526,9 @@ pub fn draw(layout: &Layout, readout: &Readout, blocks: &[Block]) -> Frame {
         };
         draw_text(&mut frame, i64::from(x), i64::from(y), scale, label, color);
     }
+    if let Some(card) = &readout.card {
+        draw_card(&mut frame, layout, card);
+    }
     frame
 }
 
@@ -432,7 +561,7 @@ mod tests {
         assert!(scene.timeline.is_none());
         assert_eq!(
             scene.buttons.iter().map(|b| b.label).collect::<Vec<_>>(),
-            ["CAM", "RENDER"]
+            ["CAM", "RENDER", "OPEN"]
         );
 
         // Without bars, or with no room for them, it has the window.
@@ -461,12 +590,12 @@ mod tests {
             let (x, y) = middle(button.place);
             assert_eq!(layout.hit(x, y, 100), Hit::Button(button.action));
         }
-        assert_eq!(layout.buttons.len(), 6);
+        assert_eq!(layout.buttons.len(), 8);
         // Buttons do not overlap and stay inside the window.
         for pair in layout.buttons.windows(2) {
             assert!(pair[0].place.x + pair[0].place.width < pair[1].place.x);
         }
-        let last = layout.buttons[5].place;
+        let last = layout.buttons[7].place;
         assert!(last.x + last.width <= 1280 && last.y + last.height <= 720);
 
         let bar = layout.timeline.unwrap();
@@ -564,6 +693,58 @@ mod tests {
             &blocks,
         );
         assert!(bare.rgba.iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn buttons_go_onto_more_rows_where_a_window_is_narrow() {
+        // A phone held upright.
+        let layout = Layout::new(1080, 2200, Some(2.39), true, true);
+        assert_eq!(layout.buttons.len(), 8);
+        let rows: Vec<u32> = layout.buttons.iter().map(|b| b.place.y).collect();
+        assert!(rows[7] > rows[0]);
+        for button in &layout.buttons {
+            let place = button.place;
+            assert!(place.x + place.width < 1080 && place.y + place.height < 2200);
+        }
+    }
+
+    #[test]
+    fn a_list_keeps_its_chosen_line_in_sight_and_says_what_is_pressed() {
+        let layout = Layout::new(960, 540, Some(1.85), true, true);
+        let card = Card {
+            title: "FILES".into(),
+            lines: (0..100).map(|n| format!("file {n}")).collect(),
+            chosen: Some(60),
+            help: "HELP",
+        };
+        let (place, first, count) = layout.card_place(&card).unwrap();
+        assert!(first < 60 && 60 < first + count);
+        assert!(place.y >= layout.top.unwrap().height);
+        // Press the middle of each line shown.
+        let x = f64::from(place.x + 10);
+        for row in 0..count {
+            let y = f64::from(place.y + (3 + 11 + 11 * row as u32 + 4) * layout.scale);
+            assert_eq!(layout.line_at(&card, x, y), Some(first + row));
+        }
+        assert_eq!(layout.line_at(&card, x, f64::from(place.y + 4)), None);
+        assert_eq!(layout.line_at(&card, x, 2.0), None);
+        let short = Card {
+            lines: vec!["only".into()],
+            chosen: Some(0),
+            ..card
+        };
+        assert_eq!(layout.card_place(&short).unwrap().1, 0);
+    }
+
+    #[test]
+    fn words_to_read_are_broken_between_words() {
+        let width = text_width("HOLD THIS", 1);
+        assert_eq!(
+            wrapped("HOLD THIS LONGER", 1, width),
+            ["HOLD THIS", "LONGER"]
+        );
+        assert_eq!(wrapped("ABCDEFGHIJKL", 1, width), ["ABCDEFGHI", "JKL"]);
+        assert!(wrapped("ABC", 1, 0).is_empty());
     }
 
     #[test]

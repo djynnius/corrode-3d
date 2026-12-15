@@ -10,11 +10,14 @@
 //! (or page up and page down) step a shot; home and end go to the ends;
 //! C leaves or returns to the shot's camera; O lays the reference over
 //! the picture and `[` and `]` change how strongly; R switches between
-//! the preview and the reference renderer; H hides the bars. Dragging in
+//! the preview and the reference renderer; H hides the bars; N writes a
+//! note on the frame; F lists files to open. Dragging in
 //! the picture looks around, dragging with the right button or two
 //! fingers slides, and the wheel or a pinch comes closer.
 
+pub mod clip;
 pub mod hud;
+pub mod picker;
 pub mod player;
 pub mod screen;
 
@@ -22,6 +25,7 @@ use std::sync::Arc;
 
 use corrode_core::gpu::{self, Gpu};
 use corrode_core::wgpu;
+use corrode_film::notes::Notes;
 use corrode_film::project::{EXAMPLE, Project};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -32,7 +36,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::hud::{Hit, Layout};
-use crate::player::{Action, Files, Player};
+use crate::player::{Action, Files, Keep, Player};
 use crate::screen::Screen;
 
 /// The small film that comes with Corrode, for when nothing is opened.
@@ -47,7 +51,11 @@ pub fn open(path: &std::path::Path) -> Result<Player, String> {
     let is_project = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
-    if is_project {
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder.to_owned(),
+        _ => ".".into(),
+    };
+    let mut player = if is_project {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
         let project = Project::from_json(&text).map_err(|problems| {
@@ -57,18 +65,23 @@ pub fn open(path: &std::path::Path) -> Result<Player, String> {
                 problems.join("\n- ")
             )
         })?;
-        let folder = match path.parent() {
-            Some(folder) if !folder.as_os_str().is_empty() => folder.to_owned(),
-            _ => ".".into(),
-        };
-        Ok(Player::film(project, Files::Folder(folder)))
+        let mut player = Player::film(project, Files::Folder(folder.clone()));
+        let notes_path = Notes::path_for(path);
+        // Notes that cannot be read are left alone, not written over.
+        match Notes::load(&notes_path) {
+            Ok(notes) => player.keep_notes(Keep::File(notes_path), notes),
+            Err(problem) => player.say(problem),
+        }
+        player
     } else {
         let imported = corrode_core::import::load(path).map_err(|error| error.to_string())?;
         for warning in &imported.warnings {
             log::warn!("{warning}");
         }
-        Ok(Player::scene(imported.scene))
-    }
+        Player::scene(imported.scene)
+    };
+    player.home = folder;
+    Ok(player)
 }
 
 /// A window together with everything needed to draw into it.
@@ -154,8 +167,14 @@ impl Canvas {
     }
 }
 
-/// Sent to the event loop when the canvas has finished opening.
-pub struct Opened(Result<Canvas, String>);
+/// Sent to the event loop when something has finished opening.
+// Only a browser opens things in the background.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum Opened {
+    Canvas(Result<Box<Canvas>, String>),
+    /// What the person picked.
+    Film(Box<Result<Player, String>>),
+}
 
 /// What a held press is doing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +201,9 @@ struct Viewer {
     drag: Option<Drag>,
     /// Fingers on the screen, by their numbers.
     fingers: Vec<(u64, (f64, f64))>,
+    /// Whether the keyboard on the screen is up.
+    #[cfg(target_os = "android")]
+    keyboard: bool,
 }
 
 impl Viewer {
@@ -195,8 +217,60 @@ impl Viewer {
         attributes
     }
 
-    fn accept(&mut self, event_loop: &ActiveEventLoop, opened: Opened) {
-        match opened.0 {
+    /// Watch something else from now on.
+    fn show(&mut self, opened: Result<Player, String>) {
+        match opened {
+            Ok(mut player) => {
+                player.hud = self.player.hud;
+                self.player = player;
+                self.drag = None;
+                if let Some(canvas) = &mut self.canvas {
+                    // Nothing held for the old film is any use now.
+                    canvas.screen = Screen::new(&canvas.gpu, canvas.config.format);
+                }
+            }
+            Err(problem) => {
+                log::error!("{problem}");
+                self.player.say(problem.replace('\n', " "));
+            }
+        }
+        if let Some(canvas) = &self.canvas {
+            canvas.window.request_redraw();
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        // A browser has its own way to choose files.
+        #[cfg(target_arch = "wasm32")]
+        if action == Action::Open {
+            return web::pick(self.proxy.clone());
+        }
+        self.player.act(action);
+    }
+
+    /// See to what the player cannot do itself.
+    fn follow_up(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.player.take_wanted() {
+            self.show(open(&path));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(notes) = self.player.take_notes() {
+            web::keep_notes(notes);
+        }
+        // Bring up the keyboard on a phone.
+        #[cfg(target_os = "android")]
+        if let Some(canvas) = &self.canvas {
+            let is_writing = self.player.is_writing();
+            if is_writing != self.keyboard {
+                canvas.window.set_ime_allowed(is_writing);
+                self.keyboard = is_writing;
+            }
+        }
+    }
+
+    fn accept(&mut self, event_loop: &ActiveEventLoop, opened: Result<Canvas, String>) {
+        match opened {
             Ok(canvas) => {
                 canvas.window.request_redraw();
                 self.canvas = Some(canvas);
@@ -216,8 +290,28 @@ impl Viewer {
             return;
         };
         self.pointer = (x, y);
-        match canvas.layout(&self.player).hit(x, y, self.player.total()) {
-            Hit::Button(action) => self.player.act(action),
+        let layout = canvas.layout(&self.player);
+        let hit = layout.hit(x, y, self.player.total());
+        if self.player.is_asking() {
+            let line = self
+                .player
+                .card()
+                .and_then(|card| layout.line_at(&card, x, y));
+            match (line, hit) {
+                (Some(line), _) => self.player.press_line(line),
+                // A phone has no Enter key to keep a note with, nor Escape.
+                (None, Hit::Button(Action::Note)) if self.player.is_writing() => {
+                    self.player.confirm();
+                }
+                (None, Hit::Button(Action::Open)) if !self.player.is_writing() => {
+                    self.player.cancel();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match hit {
+            Hit::Button(action) => self.act(action),
             Hit::Timeline(frame) => {
                 self.player.seek(frame);
                 self.drag = Some(Drag::Scrub);
@@ -315,6 +409,25 @@ impl Viewer {
         }
     }
 
+    /// A key while something is being asked for.
+    fn answer(&mut self, key: &Key, text: Option<&str>) {
+        match key {
+            Key::Named(NamedKey::Enter) => self.player.confirm(),
+            Key::Named(NamedKey::Escape | NamedKey::BrowserBack) => self.player.cancel(),
+            Key::Named(NamedKey::Backspace) => self.player.erase(),
+            Key::Named(NamedKey::ArrowUp) => self.player.step_list(-1),
+            Key::Named(NamedKey::ArrowDown) => self.player.step_list(1),
+            Key::Named(NamedKey::PageUp) => self.player.step_list(-10),
+            Key::Named(NamedKey::PageDown) => self.player.step_list(10),
+            _ => match (text, key) {
+                (Some(text), _) => self.player.type_text(text),
+                (None, Key::Character(text)) => self.player.type_text(text),
+                (None, Key::Named(NamedKey::Space)) => self.player.type_text(" "),
+                _ => {}
+            },
+        }
+    }
+
     fn key(&mut self, key: &Key, repeat: bool) {
         let action = match key {
             Key::Named(NamedKey::ArrowLeft) => Action::StepBack,
@@ -334,11 +447,13 @@ impl Viewer {
                 "o" => Action::Overlay,
                 "r" => Action::Renderer,
                 "h" => Action::Hud,
+                "n" => Action::Note,
+                "f" => Action::Open,
                 _ => return,
             },
             _ => return,
         };
-        self.player.act(action);
+        self.act(action);
     }
 }
 
@@ -363,15 +478,18 @@ impl ApplicationHandler<Opened> for Viewer {
         {
             let proxy = self.proxy.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let _ = proxy.send_event(Opened(opening.await));
+                let _ = proxy.send_event(Opened::Canvas(opening.await.map(Box::new)));
             });
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.accept(event_loop, Opened(pollster::block_on(opening)));
+        self.accept(event_loop, pollster::block_on(opening));
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, opened: Opened) {
-        self.accept(event_loop, opened);
+        match opened {
+            Opened::Canvas(canvas) => self.accept(event_loop, canvas.map(|canvas| *canvas)),
+            Opened::Film(player) => self.show(*player),
+        }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -406,7 +524,11 @@ impl ApplicationHandler<Opened> for Viewer {
                 return;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.key(&event.logical_key, event.repeat);
+                if self.player.is_asking() {
+                    self.answer(&event.logical_key, event.text.as_deref());
+                } else {
+                    self.key(&event.logical_key, event.repeat);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.drag.is_none() {
@@ -428,11 +550,18 @@ impl ApplicationHandler<Opened> for Viewer {
                     MouseScrollDelta::LineDelta(_, lines) => lines,
                     MouseScrollDelta::PixelDelta(pixels) => pixels.y as f32 / 60.0,
                 };
-                self.zoom(0.9_f32.powf(notches));
+                if self.player.is_asking() {
+                    self.player.step_list(-notches.round() as i32);
+                } else {
+                    self.zoom(0.9_f32.powf(notches));
+                }
             }
             WindowEvent::Touch(touch) => self.touch(touch),
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::DroppedFile(path) => self.show(open(&path)),
             _ => return,
         }
+        self.follow_up();
         // Whatever was done, show it.
         if let Some(canvas) = &self.canvas {
             canvas.window.request_redraw();
@@ -450,6 +579,8 @@ fn viewer(event_loop: &EventLoop<Opened>, player: Player) -> Viewer {
         pointer: (0.0, 0.0),
         drag: None,
         fingers: Vec::new(),
+        #[cfg(target_os = "android")]
+        keyboard: false,
     }
 }
 
@@ -475,17 +606,21 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // A project put in the app's own files folder is the one shown:
     // Android/data/dev.corrode.view/files/project.json, with its models
     // and references beside it. Otherwise the example film.
-    let own = app
-        .external_data_path()
+    let home = app.external_data_path();
+    let own = home
+        .as_ref()
         .map(|folder| folder.join("project.json"))
         .filter(|path| path.is_file());
-    let player = match own {
+    let mut player = match own {
         Some(path) => open(&path).unwrap_or_else(|error| {
             log::error!("{error}");
             example()
         }),
         None => example(),
     };
+    if let Some(home) = home {
+        player.home = home;
+    }
     let event_loop = match EventLoop::with_user_event().with_android_app(app).build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -503,12 +638,17 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 mod web {
     //! Opening what the page's address asks for.
 
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
     use corrode_film::project::Project;
     use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
     use wasm_bindgen_futures::JsFuture;
 
+    use winit::event_loop::EventLoopProxy;
+
+    use super::{Keep, Notes, Opened};
     use crate::player::{Files, Player};
 
     async fn fetch(url: &str) -> Result<Vec<u8>, String> {
@@ -611,7 +751,109 @@ mod web {
                 Err(error) => log::warn!("{error}"),
             }
         }
-        Ok(Some(Player::film(project, Files::Held(held))))
+        Ok(Some(film(project, held, &asked)))
+    }
+
+    thread_local! {
+        /// What the notes of the film being shown are kept under.
+        static FILM: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.local_storage().ok()?
+    }
+
+    /// A film with the notes this browser has kept for it. `name` is that
+    /// of its project file.
+    fn film(project: Project, held: HashMap<String, Vec<u8>>, name: &str) -> Player {
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let file = std::path::Path::new(file).with_extension("notes.json");
+        let file = file.to_string_lossy().into_owned();
+        let notes = storage()
+            .and_then(|storage| storage.get_item(&file).ok()?)
+            .and_then(|text| Notes::parse(&text).ok())
+            .unwrap_or_default();
+        FILM.set(file);
+        offer_notes(&notes);
+        let mut player = Player::film(project, Files::Held(held));
+        player.keep_notes(Keep::Page, notes);
+        player
+    }
+
+    /// Keep notes in this browser and offer them as a file.
+    pub fn keep_notes(notes: &Notes) {
+        if let Some(storage) = storage() {
+            let _ = FILM.with_borrow(|file| storage.set_item(file, &notes.to_json()));
+        }
+        offer_notes(notes);
+    }
+
+    /// Show a link on the page to save the notes as a file, which goes
+    /// beside the project for an agent to read.
+    fn offer_notes(notes: &Notes) {
+        let link = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id("notes"));
+        let Some(link) = link else { return };
+        if notes.notes.is_empty() {
+            let _ = link.set_attribute("hidden", "");
+            return;
+        }
+        let text = String::from(js_sys::encode_uri_component(&notes.to_json()));
+        let _ = link.set_attribute("href", &format!("data:application/json,{text}"));
+        let _ = FILM.with_borrow(|file| link.set_attribute("download", file));
+        let _ = link.remove_attribute("hidden");
+    }
+
+    /// Ask for files with the browser's own window: a scene, or a project
+    /// together with everything it names.
+    pub fn pick(proxy: EventLoopProxy<Opened>) {
+        let input = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.create_element("input").ok())
+            .and_then(|input| input.dyn_into::<web_sys::HtmlInputElement>().ok());
+        let Some(input) = input else { return };
+        input.set_type("file");
+        input.set_multiple(true);
+        let asked = input.clone();
+        let chosen = Closure::once_into_js(move || {
+            let Some(files) = asked.files() else { return };
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut held = HashMap::new();
+                for index in 0..files.length() {
+                    let Some(file) = files.get(index) else {
+                        continue;
+                    };
+                    if let Ok(bytes) = JsFuture::from(file.array_buffer()).await {
+                        held.insert(file.name(), js_sys::Uint8Array::new(&bytes).to_vec());
+                    }
+                }
+                if !held.is_empty() {
+                    let _ = proxy.send_event(Opened::Film(Box::new(from_picked(held))));
+                }
+            });
+        });
+        input.set_onchange(Some(chosen.unchecked_ref()));
+        input.click();
+    }
+
+    fn from_picked(mut held: HashMap<String, Vec<u8>>) -> Result<Player, String> {
+        let is_project = |name: &&String| {
+            let name = name.to_ascii_lowercase();
+            name.ends_with(".json") && !name.ends_with(".notes.json")
+        };
+        if let Some(name) = held.keys().find(is_project).cloned() {
+            let text = String::from_utf8(held.remove(&name).expect("just found"))
+                .map_err(|_| format!("{name} is not text"))?;
+            let project = Project::from_json(&text).map_err(|problems| {
+                format!("{name} is not a sound project: {}", problems.join("; "))
+            })?;
+            return Ok(film(project, held, &name));
+        }
+        let (name, bytes) = held.iter().next().ok_or("no file was chosen")?;
+        let imported =
+            corrode_core::import::load_slice(bytes).map_err(|error| format!("{name}: {error}"))?;
+        Ok(Player::scene(imported.scene))
     }
 
     /// Put words on the page in place of the viewer.
