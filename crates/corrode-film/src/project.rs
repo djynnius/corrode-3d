@@ -45,6 +45,9 @@ pub struct Project {
     pub sets: BTreeMap<String, Set>,
     #[serde(default)]
     pub sequences: Vec<Sequence>,
+    /// Pictures and films to work from.
+    #[serde(default)]
+    pub references: Vec<Reference>,
 }
 
 fn default_frame_rate() -> String {
@@ -253,6 +256,45 @@ pub struct LightSpec {
     pub cone_deg: Option<f32>,
 }
 
+/// Something to work from: a storyboard panel, a photograph, a frame of
+/// another film. Corrode does not read meaning into it; `compare` puts it
+/// next to the rendered shot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    /// A PNG or JPEG picture or a film file. A path that does not start
+    /// at the root is taken from the folder the project file is in.
+    pub file: String,
+    #[serde(default)]
+    pub notes: String,
+    /// For a film file: the moment that matters, in seconds from its
+    /// start.
+    #[serde(default)]
+    pub time_s: Option<f64>,
+}
+
+impl Reference {
+    fn problems(references: &[Self]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (index, reference) in references.iter().enumerate() {
+            if reference.file.trim().is_empty() {
+                problems.push(format!(
+                    "references[{index}].file: give the path of a picture or film"
+                ));
+            }
+            if reference
+                .time_s
+                .is_some_and(|time| !(time >= 0.0 && time.is_finite()))
+            {
+                problems.push(format!(
+                    "references[{index}].time_s: must be 0 or more seconds"
+                ));
+            }
+        }
+        problems
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
@@ -272,6 +314,9 @@ pub struct SceneEntry {
     pub notes: String,
     #[serde(default)]
     pub shots: Vec<Shot>,
+    /// Pictures and films to work from.
+    #[serde(default)]
+    pub references: Vec<Reference>,
 }
 
 /// How much of the subject the picture takes in.
@@ -563,6 +608,9 @@ pub struct Shot {
     pub camera_move: Option<Move>,
     #[serde(default)]
     pub action: Vec<Action>,
+    /// Pictures and films to work from.
+    #[serde(default)]
+    pub references: Vec<Reference>,
 }
 
 /// A shot together with where it sits in the project.
@@ -740,6 +788,15 @@ impl Project {
             }
         }
 
+        problems.extend(Reference::problems(&self.references));
+        for (s, sequence) in self.sequences.iter().enumerate() {
+            for (c, scene) in sequence.scenes.iter().enumerate() {
+                for problem in Reference::problems(&scene.references) {
+                    problems.push(format!("sequences[{s}].scenes[{c}]: {problem}"));
+                }
+            }
+        }
+
         let mut seen = HashSet::new();
         for entry in self.shots() {
             let place = entry.location();
@@ -756,6 +813,9 @@ impl Project {
                 ));
                 continue;
             };
+            for problem in Reference::problems(&shot.references) {
+                problems.push(format!("{place}: {problem}"));
+            }
             for problem in shot.problems(set) {
                 problems.push(format!("{place}: {problem}"));
             }
@@ -848,6 +908,12 @@ impl LightSpec {
 }
 
 impl Shot {
+    /// Whether the shot is still to be blocked: it names neither a subject
+    /// nor a camera, so there is nothing to film yet.
+    pub fn is_stub(&self) -> bool {
+        self.subject.is_none() && self.camera.is_none()
+    }
+
     /// The object a named field refers to, or what is wrong.
     fn problems(&self, set: &Set) -> Vec<String> {
         let mut problems = Vec::new();
@@ -899,11 +965,10 @@ impl Shot {
             }
         }
 
-        if self.subject.is_none() {
-            if self.camera.is_none() {
-                problems
-                    .push("needs a \"subject\" to frame, or a \"camera\" with a position".into());
-            }
+        // A shot with neither a subject nor a camera is a stub still to be
+        // blocked, as shot lists make. It can be kept in a project, and
+        // says what it lacks when it is asked for.
+        if self.subject.is_none() && self.camera.is_some() {
             for (field, given) in [
                 ("with", self.with.is_some()),
                 ("foreground", self.foreground.is_some()),
@@ -1009,7 +1074,10 @@ impl Shot {
                 )
             };
             let (wanted, value, unwanted, other) = amount;
-            if !value.is_some_and(|value| value > 0.0 && value.is_finite()) {
+            // A stub may name its move before anyone has said how far it
+            // goes, as shot lists do.
+            let unsaid = value.is_none() && self.is_stub();
+            if !unsaid && !value.is_some_and(|value| value > 0.0 && value.is_finite()) {
                 problems.push(format!(
                     "move: this kind of move needs \"{wanted}\", greater than 0"
                 ));
@@ -1201,5 +1269,53 @@ mod tests {
                 .unwrap_err()
                 .contains("Shots: 1A, 1B, 1C, 1D, 1E, 1F.")
         );
+    }
+
+    #[test]
+    fn a_stub_may_be_kept_and_references_are_checked() {
+        let mut value: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+        // What a shot list gives: a size and a move, but nobody to frame
+        // and no distance.
+        value["sequences"][0]["scenes"][0]["shots"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "9Z",
+                "size": "close-up",
+                "move": { "type": "push-in" },
+                "references": [{ "file": "boards/9z.png", "notes": "panel 4" }],
+            }));
+        value["references"] = serde_json::json!([{ "file": "ref.mp4", "time_s": 12.5 }]);
+        let project = Project::from_json(&value.to_string()).unwrap();
+        let stub = project.shot("9Z").unwrap().shot;
+        assert!(stub.is_stub());
+        assert_eq!(stub.references[0].file, "boards/9z.png");
+        assert_eq!(project.references[0].time_s, Some(12.5));
+        assert!(!project.shot("1A").unwrap().shot.is_stub());
+
+        // Once it has a subject it is a shot like any other, and must say
+        // how far the move goes.
+        value["sequences"][0]["scenes"][0]["shots"][6]["subject"] = "MARA".into();
+        let problems = Project::from_json(&value.to_string()).unwrap_err();
+        assert!(problems[0].contains("needs \"distance_m\""), "{problems:?}");
+
+        value["sequences"][0]["scenes"][0]["shots"][6]["move"]["distance_m"] = 0.3.into();
+        value["sequences"][0]["scenes"][0]["shots"][6]["references"][0]["file"] = " ".into();
+        value["references"][0]["time_s"] = (-1).into();
+        value["sequences"][0]["scenes"][0]["references"] =
+            serde_json::json!([{ "file": "a.png" }, { "file": "" }]);
+        let problems = Project::from_json(&value.to_string())
+            .unwrap_err()
+            .join("\n");
+        for expected in [
+            "references[0].time_s: must be 0 or more",
+            "sequences[0].scenes[0]: references[1].file: give the path",
+            "(shot \"9Z\"): references[0].file: give the path",
+        ] {
+            assert!(
+                problems.contains(expected),
+                "wanted {expected:?} in {problems}"
+            );
+        }
     }
 }

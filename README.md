@@ -4,17 +4,20 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 4, reference renderer.** Corrode takes a project file
-that describes sets and shots in film terms ("medium close-up of MARA over
-JOE's shoulder, push in 40 cm"), works out exact cameras, answers questions
-about each shot without rendering it, and renders stills and an animatic.
-There are two renderers that share one camera, one set of lights and one
-colour pipeline: a quick preview, and a path-traced reference for pictures
-that must be right, which also writes EXR files with render passes.
-Rendering runs from the command line with no display needed, through a real
-camera: filmback, lens, depth of field, exposure from stop, shutter and ISO,
-and ACES colour. The viewer shows a scene and switches between the two
-renderers, but has no other controls yet.
+**Status: milestone 5, references.** Corrode takes a project file that
+describes sets and shots in film terms ("medium close-up of MARA over JOE's
+shoulder, push in 40 cm"), works out exact cameras, answers questions about
+each shot without rendering it, and renders stills and an animatic. It
+starts from what a production already has: storyboard sheets, a shot list
+spreadsheet or an existing film become shot stubs with their references
+attached, and any shot can be put next to its reference to see how close it
+is. An agent can use all of it as tools over the Model Context Protocol and
+sees the pictures directly. There are two renderers that share one camera,
+one set of lights and one colour pipeline: a quick preview, and a
+path-traced reference that also writes EXR files with render passes.
+Rendering runs from the command line with no display needed. The viewer
+shows a scene and switches between the two renderers, but has no other
+controls yet.
 
 ## Install
 
@@ -119,6 +122,64 @@ with an error. `corrode validate` does the same for the whole project.
 and frame number on it. Shots where nothing moves are rendered once.
 `--video` joins them into a film file and needs `ffmpeg`.
 
+### References and shot lists
+
+Corrode does not read meaning into pictures. It splits, attaches, measures
+and compares, so that an agent's reading of them can be exact and checked.
+
+```sh
+corrode shotlist images board1.jpg board2.jpg --project film.json
+corrode shotlist data shots.csv --project film.json
+corrode shotlist video reference.mp4 --project film.json --scene Reel
+corrode attach film.json mood.jpg --shot 1C --notes "the light"
+corrode compare film.json 1C -o compare/
+corrode frames reference.mp4 -o stills/ --cuts
+```
+
+- `shotlist images` finds the panels on storyboard sheets or photographed
+  shot lists (PNG or JPEG): drawn frames, pasted pictures or a ruled table,
+  in reading order. Each panel is cut out and becomes a shot stub with the
+  panel as its reference. It also writes each sheet with the panels outlined
+  and numbered, to check by eye. If panels are missed, `--rows` and
+  `--columns` divide the sheet evenly instead.
+- `shotlist data` reads a CSV or JSON table with headings such as shot,
+  scene, size, angle, lens, move, description, duration and subject. Usual
+  film wording is understood (MCU, WS, dolly in, crane up, 0:04). What is
+  not is kept in the shot's notes and listed as a warning, never dropped
+  and never guessed.
+- `shotlist video` finds the cuts of a film with `ffmpeg` and makes a stub
+  for each shot, as long as it runs, with a frame from its middle attached.
+- A stub is a shot with no subject and no camera yet. A project may hold
+  stubs: `validate` lists what each still needs, and `animatic` holds on
+  the stub's panel for its length, so a storyboard cuts together before
+  anything is blocked.
+- `attach` adds a picture or a film (with `--time`) to a shot, a scene or
+  the project. References are plain entries in the project file.
+- `compare` renders a shot and writes it side by side with its reference,
+  the reference laid over it (`--opacity`), and where they differ. It
+  reports how well outlines line up, from about 0 to 1, which is the
+  number to watch when matching a drawing. `--with` picks another of the
+  shot's references or any file; `--fit contain|cover|stretch` says how a
+  reference of another shape is fitted.
+- `frames` takes stills from a film at `--every` so many seconds or one
+  from each shot between `--cuts`, with a contact sheet carrying timecodes.
+
+### For agents: the tool server
+
+```sh
+corrode mcp                                  # serve the commands as tools
+```
+
+`corrode mcp` speaks the Model Context Protocol over standard input and
+output. Each tool is one of the commands above and returns the same JSON
+report; pictures it makes come back as images, so an agent that can see
+looks at its render, its comparison or the split storyboard directly. To
+add it to a client that reads an `mcpServers` list:
+
+```json
+{ "mcpServers": { "corrode": { "command": "corrode", "args": ["mcp"] } } }
+```
+
 ### The camera
 
 ```sh
@@ -209,12 +270,22 @@ glowing panel to within 1%), the sky and ground lighting the scene with
 proper shadowing, motion blur, EXR output and passes.
 
 Not yet: poses for figures (they only stand), following a moving subject
-with the solver, white balance, shot sheets and plan views, named camera
+with the solver, white balance, shot sheets and plan views, solving a
+camera from points marked on a reference still, changing a project by
+patches, named camera
 models (give the sensor size instead), anamorphic lenses, focus breathing
 and lens distortion, HDR (PQ) and P3 displays, auto-exposure, animation and
 skinning (files show their rest pose), image-based lighting, shadows from
 point and spot lights in the preview, and any glTF extension beyond
 `KHR_lights_punctual` and `KHR_materials_emissive_strength`.
+
+Known limits of working from references: panels are found on sheets that
+are roughly square-on (a couple of degrees of turn is fine; a sheet
+photographed at a steep angle needs `--rows` and `--columns`), and the
+finder has been tested on drawn sheets, not yet on a library of real
+photographed ones. The outline measure in `compare` says whether edges fall
+in the same places; it does not know what the edges are of. Cut detection
+is `ffmpeg`'s, and misses dissolves.
 
 Known limits of the reference renderer: there is no denoiser, so bright
 reflections off metal onto other surfaces stay grainy for a long time;
@@ -248,8 +319,8 @@ cargo apk build -p corrode-view --lib
 | Crate | Purpose |
 |---|---|
 | `crates/corrode-core` | Engine: scene, glTF import, preview and reference renderers, EXR writer, time. No windowing. |
-| `crates/corrode-film` | Film layer: projects, sets and shots, the shot grammar and framing solver, queries, filmbacks. |
-| `crates/corrode-cli` | The `corrode` command. Every command accepts `--json`. |
+| `crates/corrode-film` | Film layer: projects, sets and shots, the shot grammar and framing solver, queries, filmbacks, storyboard panels, shot lists, comparing with references. |
+| `crates/corrode-cli` | The `corrode` command and its tool server. Every command accepts `--json`. |
 | `crates/corrode-view` | Viewer for desktop, Android and the browser. |
 
 ## Tests

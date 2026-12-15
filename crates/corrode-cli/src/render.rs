@@ -114,6 +114,15 @@ impl Report for Rendered {
             println!("Warning: {warning}");
         }
     }
+
+    fn pictures(&self) -> Vec<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(&self.output);
+        if reference::is_exr(&path) {
+            Vec::new()
+        } else {
+            vec![path]
+        }
+    }
 }
 
 /// Pick the camera asked for, or a sensible default.

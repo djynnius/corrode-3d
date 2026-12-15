@@ -41,7 +41,7 @@ impl Studio {
 }
 
 /// Read a project, turning its problems into one message.
-fn load(path: &Path) -> Result<Project, String> {
+pub(crate) fn load(path: &Path) -> Result<Project, String> {
     Project::load(path).map_err(|problems| match problems.as_slice() {
         [only] => format!("{}: {only}", path.display()),
         many => format!(
@@ -54,7 +54,7 @@ fn load(path: &Path) -> Result<Project, String> {
 }
 
 /// The folder a project's model files are looked for in.
-fn folder_of(path: &Path) -> PathBuf {
+pub(crate) fn folder_of(path: &Path) -> PathBuf {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
         _ => PathBuf::from("."),
@@ -386,6 +386,14 @@ impl Report for ShotResult {
     fn succeeded(&self) -> bool {
         self.report.problems.is_empty()
     }
+
+    fn pictures(&self) -> Vec<PathBuf> {
+        self.picture
+            .iter()
+            .map(|picture| PathBuf::from(&picture.output))
+            .filter(|path| !reference::is_exr(path))
+            .collect()
+    }
 }
 
 pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
@@ -600,6 +608,58 @@ pub fn animatic(args: &AnimaticArgs) -> Result<Animatic, String> {
 
     for entry in &shots {
         let shot = entry.shot;
+        if shot.is_stub() {
+            // Not blocked yet: hold on its storyboard panel, or a blank
+            // card, so that the cut still runs to length.
+            let folder = folder_of(&args.project);
+            let panel = shot.references.iter().find_map(|reference| {
+                let bytes = std::fs::read(folder.join(&reference.file)).ok()?;
+                Frame::decode(&bytes).ok()
+            });
+            let card = match &panel {
+                Some(panel) => corrode_film::compare::fitted(
+                    panel,
+                    width,
+                    height,
+                    corrode_film::compare::Fit::Contain,
+                ),
+                None => Frame::filled(width, height, [40, 40, 44]),
+            };
+            for frame in 0..entry.frames {
+                let number = entry.start_frame + u64::from(frame);
+                let mut picture = card.clone();
+                if !args.no_burn_in {
+                    burnin::burn_in(
+                        &mut picture,
+                        &BurnIn {
+                            top_left: format!("{} / SCENE {}", project.name, entry.scene.name),
+                            top_right: entry.sequence.name.clone(),
+                            bottom_left: format!("{}  NOT BLOCKED", shot.id),
+                            bottom_right: format!("{}  F{number}", project.timecode(number)),
+                        },
+                    );
+                }
+                let file = args.output.join(format!("frame_{number:06}.png"));
+                let png = picture.to_png().map_err(|error| error.to_string())?;
+                std::fs::write(&file, png)
+                    .map_err(|error| format!("could not write {}: {error}", file.display()))?;
+            }
+            let problem = if panel.is_some() {
+                "not blocked yet; its reference stands in for it"
+            } else {
+                "not blocked yet; a blank card stands in for it"
+            };
+            warnings.push(format!("shot \"{}\": {problem}", shot.id));
+            made.push(AnimaticShot {
+                id: shot.id.clone(),
+                first_frame: entry.start_frame,
+                frames: entry.frames,
+                timecode: project.timecode(entry.start_frame),
+                rendered: 0,
+                problems: vec![problem.to_owned()],
+            });
+            continue;
+        }
         let (stage, camera) = stages.open(entry)?;
         let exposure =
             query::exposure_settings(&project, shot).map_or(Exposure::Relative, Exposure::Physical);

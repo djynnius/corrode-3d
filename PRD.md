@@ -229,7 +229,7 @@ These are proposed targets, to be confirmed against real hardware once a prototy
 | M2 | Physical camera and light | Filmbacks, lenses, depth of field, photometric lights, exposure, ACES output. Accuracy tests passing. Done, except named camera models, area lights and HDR displays, which wait on later milestones. |
 | M3 | Shots | Project structure, shot grammar, framing solver, queries, keyframe animation, animatic export. Done, except figure poses, skeletal animation from glTF and continuity checks, which wait on later milestones. |
 | M4 | Reference renderer | Path tracer on all backends, EXR, render passes. Done, except motion-vector and per-light passes, and it is not yet timed on a hardware GPU or tried in a browser or on a phone. |
-| M5 | References | Reference attachment, shot list ingest from images and CSV, compare tools, video frame extraction, MCP server. |
+| M5 | References | Reference attachment, shot list ingest from images and CSV, compare tools, video frame extraction, MCP server. Done. Camera match from a still (P1) and incremental edits by patch (P1) are not. |
 | M6 | Viewer | Desktop, Android and web viewer with timeline and reference overlay. |
 | M7 | Depth | Rigs, anamorphic, motion blur, IES, sun and sky, shot sheets, camera match from stills. |
 

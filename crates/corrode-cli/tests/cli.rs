@@ -780,3 +780,611 @@ fn traces_a_shot_with_and_without_motion_blur() {
     );
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// A storyboard sheet: paper with framed panels in rows, each with a
+/// figure drawn in it.
+fn storyboard(columns: u32, rows: u32) -> Frame {
+    let mut sheet = Frame::filled(1200, 800, [236, 234, 228]);
+    let (w, h) = (1000 / columns - 60, 640 / rows - 80);
+    for row in 0..rows {
+        for column in 0..columns {
+            let (x, y) = (100 + column * (1000 / columns), 80 + row * (640 / rows));
+            sheet.paste(&Frame::filled(w, h, [30, 30, 30]), x, y);
+            sheet.paste(&Frame::filled(w - 8, h - 8, [236, 234, 228]), x + 4, y + 4);
+            sheet.paste(
+                &Frame::filled(w / 6, h / 2, [110, 110, 110]),
+                x + w / 3 + column * 10,
+                y + h / 3,
+            );
+        }
+    }
+    sheet
+}
+
+#[test]
+fn turns_a_storyboard_sheet_into_shots_with_their_panels() {
+    let folder = scratch("storyboard");
+    let sheet = folder.join("board.png");
+    std::fs::write(&sheet, storyboard(3, 2).to_png().unwrap()).unwrap();
+    let project = folder.join("film.json");
+
+    let output = corrode(&[
+        "shotlist",
+        "images",
+        sheet.to_str().unwrap(),
+        "--project",
+        project.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["scene"], "Scene 1");
+    assert_eq!(
+        report["shots_added"],
+        serde_json::json!(["1", "2", "3", "4", "5", "6"])
+    );
+    assert_eq!(report["warnings"], serde_json::json!([]));
+    let panels = report["sheets"][0]["panels"].as_array().unwrap();
+    assert_eq!(report["sheets"][0]["method"], "found");
+    assert_eq!(panels.len(), 6);
+    // Reading order: the second panel is to the right of the first, the
+    // fourth is below it.
+    assert!(panels[1]["x"].as_u64() > panels[0]["x"].as_u64());
+    assert!(panels[3]["y"].as_u64().unwrap() > panels[0]["y"].as_u64().unwrap() + 100);
+    for panel in panels {
+        let picture =
+            Frame::from_png(&std::fs::read(panel["file"].as_str().unwrap()).unwrap()).unwrap();
+        assert!(picture.width.abs_diff(273) < 12 && picture.height.abs_diff(240) < 12);
+    }
+    assert!(std::path::Path::new(report["sheets"][0]["overview"].as_str().unwrap()).is_file());
+
+    // The project was made, with a stub for each panel that points at it
+    // from the project's own folder.
+    let written: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    let shots = written["sequences"][0]["scenes"][0]["shots"]
+        .as_array()
+        .unwrap();
+    assert_eq!(shots.len(), 6);
+    assert_eq!(
+        shots[2],
+        serde_json::json!({ "id": "3", "references": [{ "file": "references/board-03.png" }] })
+    );
+    // It is sound, and says what each stub still needs.
+    let checked = json(&corrode(&["validate", project.to_str().unwrap(), "--json"]));
+    assert_eq!(checked["shots"].as_array().unwrap().len(), 6);
+    assert!(
+        checked["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("needs a \"subject\"")
+    );
+
+    // A second sheet carries on from where the first left off, in a
+    // scene of its own, divided as told.
+    let output = corrode(&[
+        "shotlist",
+        "images",
+        sheet.to_str().unwrap(),
+        "--project",
+        project.to_str().unwrap(),
+        "--scene",
+        "Chase",
+        "--rows",
+        "1",
+        "--columns",
+        "2",
+        "--json",
+    ]);
+    let report = json(&output);
+    assert_eq!(report["shots_added"], serde_json::json!(["7", "8"]));
+    assert_eq!(report["sheets"][0]["method"], "grid");
+    assert_eq!(report["sheets"][0]["panels"][1]["x"], 600);
+    let written: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    assert_eq!(written["sequences"][0]["scenes"][1]["name"], "Chase");
+
+    // A blank sheet has nothing to find, and says what to do about it.
+    let blank = folder.join("blank.png");
+    std::fs::write(
+        &blank,
+        Frame::filled(400, 300, [240, 240, 240]).to_png().unwrap(),
+    )
+    .unwrap();
+    let output = corrode(&[
+        "shotlist",
+        "images",
+        blank.to_str().unwrap(),
+        "-o",
+        folder.join("split").to_str().unwrap(),
+        "--json",
+    ]);
+    let report = json(&output);
+    assert_eq!(report["project"], Value::Null);
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("--rows and --columns")
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn reads_a_shot_list_table_into_a_project() {
+    let project = example_project("shot-list", |_| {});
+    let folder = project.parent().unwrap().to_owned();
+    let list = folder.join("list.csv");
+    std::fs::write(
+        &list,
+        "Shot,Scene,Size,Angle,Lens,Move,Description,Duration,Character\n\
+         2A,1,MCU,Eye level,50mm,Push in,Mara looks up,3s,Mara\n\
+         2B,1,Two shot,,35,Handheld,They argue,0:06,\n\
+         3A,Street,WS,High,24,Static,\"Outside, later\",4,\n",
+    )
+    .unwrap();
+    let before = std::fs::read(&project).unwrap();
+    let output = corrode(&[
+        "shotlist",
+        "data",
+        list.to_str().unwrap(),
+        "--project",
+        project.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["shots_added"], serde_json::json!(["2A", "2B", "3A"]));
+    assert_eq!(report["scenes"], serde_json::json!(["1", "Street"]));
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning.as_str().unwrap())
+        .collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("the size \"Two shot\"")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("the move \"Handheld\"")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("how far the push-in goes")),
+        "{warnings:?}"
+    );
+
+    let written: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    let scenes = written["sequences"][0]["scenes"].as_array().unwrap();
+    // The first two joined the scene that was there; the third made one.
+    let shots = scenes[0]["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 8);
+    assert_eq!(
+        shots[6],
+        serde_json::json!({
+            "id": "2A",
+            "notes": "Mara looks up",
+            "size": "medium-close-up",
+            "angle": "eye-level",
+            "lens_mm": 50.0,
+            "move": { "type": "push-in", "distance_m": 0.5 },
+            "seconds": 3.0,
+            "subject": "MARA",
+        })
+    );
+    assert_eq!(
+        shots[7]["notes"],
+        "They argue [Size: Two shot] [Move: Handheld]"
+    );
+    assert_eq!(scenes[1]["name"], "Street");
+    assert_eq!(scenes[1]["set"], "diner");
+    assert_eq!(scenes[1]["shots"][0]["size"], "wide");
+    // What was there is as it was.
+    let original: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(shots[0], original["sequences"][0]["scenes"][0]["shots"][0]);
+
+    // The shot with a subject can be described straight away.
+    let described = json(&corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "2A",
+        "--json",
+    ]));
+    assert_eq!(described["subject"]["size"], "medium-close-up");
+    assert_eq!(described["camera"]["focal_length_mm"], 50.0);
+
+    // Reading the list again would repeat its shots: refused, and the
+    // project is left alone.
+    let saved = std::fs::read(&project).unwrap();
+    let output = corrode(&[
+        "shotlist",
+        "data",
+        list.to_str().unwrap(),
+        "--project",
+        project.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        json(&output)["error"]
+            .as_str()
+            .unwrap()
+            .contains("already has a shot \"2A\"")
+    );
+    assert_eq!(std::fs::read(&project).unwrap(), saved);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn attaches_a_reference_and_compares_a_shot_with_it() {
+    let project = example_project("compare", |_| {});
+    let folder = project.parent().unwrap().to_owned();
+    let panel = folder.join("panel.png");
+    std::fs::write(&panel, storyboard(1, 1).to_png().unwrap()).unwrap();
+
+    let attached = json(&corrode(&[
+        "attach",
+        project.to_str().unwrap(),
+        panel.to_str().unwrap(),
+        "--shot",
+        "1B",
+        "--notes",
+        "the board",
+        "--json",
+    ]));
+    assert_eq!(attached["to"], "shot 1B");
+    assert_eq!(attached["file"], "panel.png");
+    assert_eq!(attached["references"], 1);
+    let written: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    assert_eq!(
+        written["sequences"][0]["scenes"][0]["shots"][1]["references"],
+        serde_json::json!([{ "file": "panel.png", "notes": "the board" }])
+    );
+    // To a scene and to the project as well; and not to what is not there.
+    let to_scene = json(&corrode(&[
+        "attach",
+        project.to_str().unwrap(),
+        panel.to_str().unwrap(),
+        "--scene",
+        "1",
+        "--json",
+    ]));
+    assert_eq!(to_scene["to"], "scene 1");
+    let missing = corrode(&[
+        "attach",
+        project.to_str().unwrap(),
+        panel.to_str().unwrap(),
+        "--shot",
+        "9X",
+        "--json",
+    ]);
+    assert!(
+        json(&missing)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no shot \"9X\"")
+    );
+
+    // A shot with nothing attached says how to attach something.
+    let nothing = corrode(&[
+        "compare",
+        project.to_str().unwrap(),
+        "1A",
+        "-o",
+        folder.join("none").to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        json(&nothing)["error"]
+            .as_str()
+            .unwrap()
+            .contains("corrode attach")
+    );
+
+    if !can_render() {
+        return;
+    }
+    let out = folder.join("compared");
+    let output = corrode(&[
+        "compare",
+        project.to_str().unwrap(),
+        "1B",
+        "-o",
+        out.to_str().unwrap(),
+        "--height",
+        "90",
+        "--opacity",
+        "0.25",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["shot"]["shot"], "1B");
+    assert!(report["reference"].as_str().unwrap().ends_with("panel.png"));
+    let read = |name: &str| {
+        Frame::from_png(&std::fs::read(report["files"][name].as_str().unwrap()).unwrap()).unwrap()
+    };
+    let render = read("render");
+    assert_eq!(render.height, 90);
+    for name in ["reference", "overlay", "difference"] {
+        let picture = read(name);
+        assert_eq!(
+            (picture.width, picture.height),
+            (render.width, render.height),
+            "{name}"
+        );
+    }
+    assert!(read("side_by_side").width > render.width * 2);
+    // A drawing of one box is not much like the shot.
+    assert!(report["likeness"]["mean_difference"].as_f64().unwrap() > 0.1);
+    assert!(report["likeness"]["outline_match"].as_f64().unwrap() < 0.5);
+
+    // Compared with its own render, a shot matches exactly.
+    let itself = json(&corrode(&[
+        "compare",
+        project.to_str().unwrap(),
+        "1B",
+        "-o",
+        folder.join("itself").to_str().unwrap(),
+        "--height",
+        "90",
+        "--with",
+        report["files"]["render"].as_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(itself["likeness"]["mean_difference"], 0.0);
+    assert!(itself["likeness"]["outline_match"].as_f64().unwrap() > 0.999);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn has_ffmpeg() -> bool {
+    let found = |tool: &str| Command::new(tool).arg("-version").output().is_ok();
+    if found("ffmpeg") && found("ffprobe") {
+        return true;
+    }
+    eprintln!("skipped: ffmpeg is not on this machine");
+    false
+}
+
+#[test]
+fn finds_the_cuts_of_a_film_and_makes_a_shot_for_each() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let folder = scratch("film-cuts");
+    let film = folder.join("clip.mp4");
+    // One second of red, two of blue, one and a half of green.
+    let made = Command::new("ffmpeg")
+        .args(["-y", "-v", "error"])
+        .args(["-f", "lavfi", "-i", "color=c=red:s=160x90:r=24:d=1"])
+        .args(["-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=2"])
+        .args(["-f", "lavfi", "-i", "color=c=green:s=160x90:r=24:d=1.5"])
+        .args([
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&film)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let frames = folder.join("frames");
+    let output = corrode(&[
+        "frames",
+        film.to_str().unwrap(),
+        "-o",
+        frames.to_str().unwrap(),
+        "--cuts",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert!((report["duration_s"].as_f64().unwrap() - 4.5).abs() < 0.1);
+    let cuts: Vec<f64> = report["cuts_s"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cut| cut.as_f64().unwrap())
+        .collect();
+    assert_eq!(cuts.len(), 2, "{cuts:?}");
+    assert!(
+        (cuts[0] - 1.0).abs() < 0.1 && (cuts[1] - 3.0).abs() < 0.1,
+        "{cuts:?}"
+    );
+    let taken = report["frames"].as_array().unwrap();
+    assert_eq!(taken.len(), 3);
+    assert_eq!(taken[1]["timecode"], "00:00:02:00");
+    assert!((taken[1]["shot_seconds"].as_f64().unwrap() - 2.0).abs() < 0.1);
+    // The middle of the second shot is blue.
+    let frame =
+        Frame::from_png(&std::fs::read(taken[1]["file"].as_str().unwrap()).unwrap()).unwrap();
+    let [r, g, b, _] = frame.pixel(80, 45);
+    assert!(b > 200 && r < 60 && g < 60, "{r} {g} {b}");
+    assert!(std::path::Path::new(report["contact_sheet"].as_str().unwrap()).is_file());
+
+    // At a fixed interval instead.
+    let output = corrode(&[
+        "frames",
+        film.to_str().unwrap(),
+        "-o",
+        frames.to_str().unwrap(),
+        "--every",
+        "1.5",
+        "--json",
+    ]);
+    let report = json(&output);
+    assert_eq!(report["frames"].as_array().unwrap().len(), 3);
+    assert_eq!(report["cuts_s"], Value::Null);
+
+    // As shots of a project, each as long as it runs.
+    let project = folder.join("film.json");
+    let output = corrode(&[
+        "shotlist",
+        "video",
+        film.to_str().unwrap(),
+        "--project",
+        project.to_str().unwrap(),
+        "--scene",
+        "Reel",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    let shots = report["shots_added"].as_array().unwrap();
+    assert_eq!(shots.len(), 3);
+    let written: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    let scene = &written["sequences"][0]["scenes"][0];
+    assert_eq!(scene["name"], "Reel");
+    let second = &scene["shots"][1];
+    assert_eq!(second["id"], "2");
+    assert!((second["seconds"].as_f64().unwrap() - 2.0).abs() < 0.1);
+    assert_eq!(second["references"][0]["file"], "references/clip-002.png");
+    assert_eq!(second["references"][1]["file"], "clip.mp4");
+    assert!((second["references"][1]["time_s"].as_f64().unwrap() - 2.0).abs() < 0.1);
+    let checked = json(&corrode(&["validate", project.to_str().unwrap(), "--json"]));
+    assert_eq!(checked["frames"], 108);
+
+    let missing = corrode(&[
+        "frames",
+        "no-such-film.mp4",
+        "-o",
+        frames.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        json(&missing)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no file")
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn serves_its_commands_as_tools_over_mcp() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let project = example_project("mcp", |_| {});
+    let mut server = Command::new(env!("CARGO_BIN_EXE_corrode"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut to_server = server.stdin.take().unwrap();
+    let mut from_server = BufReader::new(server.stdout.take().unwrap());
+    let mut ask = |message: Value| -> Value {
+        writeln!(to_server, "{message}").unwrap();
+        to_server.flush().unwrap();
+        // A notification gets no answer.
+        if message.get("id").is_none() {
+            return Value::Null;
+        }
+        let mut line = String::new();
+        from_server.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+    };
+
+    let hello = ask(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        },
+    }));
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(hello["result"]["serverInfo"]["name"], "corrode");
+
+    // A notification gets no answer: the next line back is for the
+    // question after it.
+    ask(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let listed = ask(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    assert_eq!(listed["id"], 2);
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for name in [
+        "corrode_validate",
+        "corrode_shot",
+        "corrode_compare",
+        "corrode_shotlist_images",
+        "corrode_shotlist_data",
+        "corrode_frames",
+    ] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+
+    let mut call = |id: u32, name: &str, arguments: Value| {
+        ask(serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        }))
+    };
+    let checked = call(
+        3,
+        "corrode_validate",
+        serde_json::json!({ "project": project }),
+    );
+    assert_eq!(checked["result"]["isError"], false);
+    let report: Value =
+        serde_json::from_str(checked["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["shots"].as_array().unwrap().len(), 6);
+
+    // Describing a shot needs no graphics device.
+    let described = call(
+        4,
+        "corrode_shot",
+        serde_json::json!({ "project": project, "shot": "1B", "render": false }),
+    );
+    assert_eq!(described["result"]["content"].as_array().unwrap().len(), 1);
+    let wrong = call(
+        5,
+        "corrode_shot",
+        serde_json::json!({ "project": project, "shot": "7Q" }),
+    );
+    assert_eq!(wrong["result"]["isError"], true);
+    assert!(
+        wrong["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("there is no shot")
+    );
+
+    if can_render() {
+        let rendered = call(
+            6,
+            "corrode_shot",
+            serde_json::json!({ "project": project, "shot": "1B" }),
+        );
+        assert_eq!(rendered["result"]["isError"], false, "{rendered}");
+        let content = rendered["result"]["content"].as_array().unwrap();
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        // Every PNG starts the same way, and so does its base64.
+        assert!(
+            content[1]["data"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBORw0KGgo")
+        );
+        let report: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report["picture"]["height"], 540);
+    }
+
+    // Closing its input ends the server.
+    drop(call);
+    drop(ask);
+    drop(to_server);
+    assert!(server.wait().unwrap().success());
+    std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
+}

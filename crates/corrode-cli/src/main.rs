@@ -8,7 +8,9 @@ mod doctor;
 mod film;
 mod filmbacks;
 mod inspect;
+mod mcp;
 mod reference;
+mod refs;
 mod render;
 
 use std::path::PathBuf;
@@ -71,6 +73,226 @@ enum Command {
     },
     /// Print the JSON Schema of the project format.
     Schema,
+    /// Attach a picture or film to work from to a shot, a scene or the
+    /// whole project.
+    Attach(AttachArgs),
+    /// Turn a shot list into shots of a project: storyboard sheets, a
+    /// table, or the cuts of a film.
+    #[command(subcommand)]
+    Shotlist(ShotlistCommand),
+    /// Take still frames from a film file, with a contact sheet. Needs
+    /// ffmpeg.
+    Frames(FramesArgs),
+    /// Render a shot and put it next to its reference: side by side, one
+    /// over the other, and where they differ.
+    Compare(Box<CompareArgs>),
+    /// Serve these commands as tools over the Model Context Protocol, on
+    /// standard input and output.
+    Mcp,
+}
+
+#[derive(clap::Args)]
+struct AttachArgs {
+    /// A project file.
+    project: PathBuf,
+
+    /// A PNG or JPEG picture, or a film file.
+    file: PathBuf,
+
+    /// Attach to this shot. Without --shot or --scene, to the project.
+    #[arg(long, conflicts_with = "scene")]
+    shot: Option<String>,
+
+    /// Attach to the scene of this name.
+    #[arg(long)]
+    scene: Option<String>,
+
+    /// What the reference is for.
+    #[arg(long, default_value = "")]
+    notes: String,
+
+    /// For a film file: the moment that matters, in seconds from its start.
+    #[arg(long, value_name = "SECONDS", value_parser = not_negative)]
+    time: Option<f64>,
+}
+
+#[derive(Subcommand)]
+enum ShotlistCommand {
+    /// Split storyboard sheets or photographed shot lists into panels,
+    /// and make one shot for each, with the panel as its reference.
+    Images(ShotlistImagesArgs),
+    /// Read shots from a CSV or JSON table with headings such as shot,
+    /// size, angle, lens, move, description and duration.
+    Data(ShotlistDataArgs),
+    /// Make one shot for each cut of a film, as long as the cut, with a
+    /// frame of it as its reference. Needs ffmpeg.
+    Video(ShotlistVideoArgs),
+}
+
+/// Where new shots go.
+#[derive(clap::Args)]
+struct SceneArgs {
+    /// The scene to add the shots to, made if it is not there. Defaults
+    /// to the project's last scene.
+    #[arg(long)]
+    scene: Option<String>,
+
+    /// The set a new scene is filmed on. Needed only when the project
+    /// has more than one.
+    #[arg(long)]
+    set: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct ShotlistImagesArgs {
+    /// PNG or JPEG pictures of the sheets, in order.
+    #[arg(required = true)]
+    sheets: Vec<PathBuf>,
+
+    /// The project to add the shots to, made if it is not there. Without
+    /// it the sheets are only split into panels.
+    #[arg(long)]
+    project: Option<PathBuf>,
+
+    #[command(flatten)]
+    scene: SceneArgs,
+
+    /// Folder for the panels. Defaults to `references` beside the project.
+    #[arg(short, long, required_unless_present = "project")]
+    output: Option<PathBuf>,
+
+    /// Rows of panels on each sheet, when they cannot be found: the sheet
+    /// is divided evenly.
+    #[arg(long, requires = "columns", value_parser = clap::value_parser!(u32).range(1..=50))]
+    rows: Option<u32>,
+
+    /// Columns of panels on each sheet.
+    #[arg(long, requires = "rows", value_parser = clap::value_parser!(u32).range(1..=50))]
+    columns: Option<u32>,
+}
+
+#[derive(clap::Args)]
+struct ShotlistDataArgs {
+    /// A .csv or .json shot list.
+    file: PathBuf,
+
+    /// The project to add the shots to, made if it is not there.
+    #[arg(long)]
+    project: PathBuf,
+
+    #[command(flatten)]
+    scene: SceneArgs,
+}
+
+#[derive(clap::Args)]
+struct ShotlistVideoArgs {
+    /// A film file.
+    video: PathBuf,
+
+    /// The project to add the shots to, made if it is not there.
+    #[arg(long)]
+    project: PathBuf,
+
+    #[command(flatten)]
+    scene: SceneArgs,
+
+    #[command(flatten)]
+    cuts: CutArgs,
+}
+
+/// How cuts are told from movement within a shot.
+#[derive(clap::Args)]
+struct CutArgs {
+    /// How much the picture must change from one frame to the next to
+    /// count as a cut, from 0 to 1. Lower finds more cuts.
+    #[arg(long, default_value_t = 0.3, value_parser = fraction)]
+    threshold: f64,
+
+    /// Cuts closer together than this are taken as one.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0.5, value_parser = not_negative)]
+    min_seconds: f64,
+}
+
+#[derive(clap::Args)]
+struct FramesArgs {
+    /// A film file.
+    video: PathBuf,
+
+    /// Folder to write the frames into, as frame_0001.png onwards, with
+    /// contact_sheet.png.
+    #[arg(short, long)]
+    output: PathBuf,
+
+    /// Take a frame this often. Without --every or --cuts, twelve frames
+    /// are taken, spread evenly.
+    #[arg(long, value_name = "SECONDS", value_parser = positive, conflicts_with = "at_cuts")]
+    every: Option<f64>,
+
+    /// Take one frame from the middle of each shot between cuts.
+    #[arg(long = "cuts")]
+    at_cuts: bool,
+
+    #[command(flatten)]
+    cuts: CutArgs,
+
+    /// Frames across the contact sheet.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=20))]
+    columns: u32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FitArg {
+    /// All of the reference, with bars where the shapes differ.
+    Contain,
+    /// The reference fills the picture and loses its edges.
+    Cover,
+    /// The reference is squeezed to the picture's shape.
+    Stretch,
+}
+
+#[derive(clap::Args)]
+struct CompareArgs {
+    /// A project file.
+    project: PathBuf,
+
+    /// The shot's id.
+    shot: String,
+
+    /// Folder to write render.png, reference.png, side_by_side.png,
+    /// overlay.png and difference.png into.
+    #[arg(short, long)]
+    output: PathBuf,
+
+    /// Which reference to compare with: its place among the shot's
+    /// references, counting from 0, or the path of any picture or film.
+    #[arg(long = "with", value_name = "REFERENCE")]
+    with: Option<String>,
+
+    /// How a reference of another shape is fitted to the picture.
+    #[arg(long, value_enum, default_value_t = FitArg::Contain)]
+    fit: FitArg,
+
+    /// How strongly the reference shows in overlay.png, from 0 to 1.
+    #[arg(long, default_value_t = 0.5, value_parser = fraction)]
+    opacity: f64,
+
+    /// Which frame of the shot, counting from 0.
+    #[arg(long, default_value_t = 0)]
+    frame: u32,
+
+    /// Width of the picture in pixels.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    width: Option<u32>,
+
+    /// Height of the picture in pixels.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    height: Option<u32>,
+
+    #[command(flatten)]
+    look: LookArgs,
+
+    #[command(flatten)]
+    reference: ReferenceArgs,
 }
 
 /// Which renderer makes the picture.
@@ -315,6 +537,20 @@ struct RenderArgs {
     reference: ReferenceArgs,
 }
 
+fn not_negative(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value >= 0.0 && value.is_finite() => Ok(value),
+        _ => Err("expected a number that is 0 or more".into()),
+    }
+}
+
+fn fraction(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if (0.0..=1.0).contains(&value) => Ok(value),
+        _ => Err("expected a number from 0 to 1".into()),
+    }
+}
+
 fn positive(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(value) if value > 0.0 && value.is_finite() => Ok(value),
@@ -371,6 +607,37 @@ trait Report: Serialize {
     fn succeeded(&self) -> bool {
         true
     }
+
+    /// Pictures the command made that are worth looking at.
+    fn pictures(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// A report of any kind.
+trait Done {
+    fn value(&self) -> serde_json::Value;
+    fn print_text(&self);
+    fn succeeded(&self) -> bool;
+    fn pictures(&self) -> Vec<PathBuf>;
+}
+
+impl<T: Report> Done for T {
+    fn value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("results always serialise")
+    }
+
+    fn print_text(&self) {
+        Report::print_text(self);
+    }
+
+    fn succeeded(&self) -> bool {
+        Report::succeeded(self)
+    }
+
+    fn pictures(&self) -> Vec<PathBuf> {
+        Report::pictures(self)
+    }
 }
 
 impl Report for Info {
@@ -384,11 +651,47 @@ fn print_json(value: &impl Serialize) {
     println!("{text}");
 }
 
-fn finish(json: bool, result: Result<impl Report, String>) -> ExitCode {
-    match result {
+fn done(result: Result<impl Report + 'static, String>) -> Result<Box<dyn Done>, String> {
+    result.map(|report| Box::new(report) as Box<dyn Done>)
+}
+
+/// Carry out a command. `mcp` is not one of these: it is the server that
+/// runs the others.
+fn run(command: Command) -> Result<Box<dyn Done>, String> {
+    match command {
+        Command::Info => done(Ok(Info {
+            version: corrode_core::VERSION,
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+        })),
+        Command::Doctor => done(Ok(doctor::run())),
+        Command::Inspect { input } => done(inspect::run(&input)),
+        Command::Render(args) => done(render::run(&args)),
+        Command::Filmbacks => done(Ok(filmbacks::run())),
+        Command::Validate { project } => done(Ok(film::validate(&project))),
+        Command::Shot(args) => done(film::shot(&args)),
+        Command::Animatic(args) => done(film::animatic(&args)),
+        Command::Example { output, force } => done(film::example(&output, force)),
+        Command::Schema => done(Ok(film::schema())),
+        Command::Attach(args) => done(refs::attach(&args)),
+        Command::Shotlist(ShotlistCommand::Images(args)) => done(refs::shotlist_images(&args)),
+        Command::Shotlist(ShotlistCommand::Data(args)) => done(refs::shotlist_data(&args)),
+        Command::Shotlist(ShotlistCommand::Video(args)) => done(refs::shotlist_video(&args)),
+        Command::Frames(args) => done(refs::frames(&args)),
+        Command::Compare(args) => done(refs::compare(*args)),
+        Command::Mcp => Err("the tool server cannot be started from within itself".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Mcp) {
+        return mcp::serve();
+    }
+    match run(cli.command) {
         Ok(report) => {
-            if json {
-                print_json(&report);
+            if cli.json {
+                print_json(&report.value());
             } else {
                 report.print_text();
             }
@@ -399,36 +702,12 @@ fn finish(json: bool, result: Result<impl Report, String>) -> ExitCode {
             }
         }
         Err(error) => {
-            if json {
+            if cli.json {
                 print_json(&Failure { error });
             } else {
                 eprintln!("corrode: {error}");
             }
             ExitCode::FAILURE
         }
-    }
-}
-
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let json = cli.json;
-    match cli.command {
-        Command::Info => finish(
-            json,
-            Ok(Info {
-                version: corrode_core::VERSION,
-                os: std::env::consts::OS,
-                arch: std::env::consts::ARCH,
-            }),
-        ),
-        Command::Doctor => finish(json, Ok(doctor::run())),
-        Command::Inspect { input } => finish(json, inspect::run(&input)),
-        Command::Render(args) => finish(json, render::run(&args)),
-        Command::Filmbacks => finish(json, Ok(filmbacks::run())),
-        Command::Validate { project } => finish(json, Ok(film::validate(&project))),
-        Command::Shot(args) => finish(json, film::shot(&args)),
-        Command::Animatic(args) => finish(json, film::animatic(&args)),
-        Command::Example { output, force } => finish(json, film::example(&output, force)),
-        Command::Schema => finish(json, Ok(film::schema())),
     }
 }

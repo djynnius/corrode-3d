@@ -4,10 +4,13 @@
 
 pub mod animate;
 pub mod burnin;
+pub mod compare;
 pub mod figure;
 pub mod filmbacks;
+pub mod panels;
 pub mod project;
 pub mod query;
+pub mod shotlist;
 pub mod solve;
 pub mod stage;
 
