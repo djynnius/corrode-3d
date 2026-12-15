@@ -142,6 +142,7 @@ impl Focus {
         ThinLens {
             aperture_radius_m: radius as f32,
             focus_distance_m: s as f32,
+            squeeze: 1.0,
         }
     }
 }
@@ -153,6 +154,11 @@ pub struct ThinLens {
     pub aperture_radius_m: f32,
     /// Distance in metres from the lens to the plane in sharp focus.
     pub focus_distance_m: f32,
+    /// How much an anamorphic lens squeezes the picture sideways: 1 for a
+    /// spherical lens, 2 for a classic anamorphic. Blur across the picture
+    /// is that many times narrower than blur up and down it, which is what
+    /// makes out-of-focus lights into upright ovals.
+    pub squeeze: f32,
 }
 
 /// How long the shutter is open for each frame, in seconds.

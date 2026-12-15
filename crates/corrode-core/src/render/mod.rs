@@ -1303,7 +1303,10 @@ impl Renderer {
             // Where on the lens this sample looks from, in camera space.
             let offset = match lens {
                 Some(lens) if sample_count > 1 => {
-                    lens_point(sample, sample_count) * lens.aperture_radius_m
+                    // An anamorphic lens blurs less across than up and down.
+                    lens_point(sample, sample_count)
+                        * lens.aperture_radius_m
+                        * glam::Vec2::new(1.0 / lens.squeeze.max(1.0), 1.0)
                 }
                 _ => glam::Vec2::ZERO,
             };

@@ -94,6 +94,16 @@ pub struct CameraDefaults {
     pub iso: Option<f64>,
     #[serde(default = "default_shutter_angle")]
     pub shutter_angle: f64,
+    /// How much the lenses squeeze the picture sideways: 1 for spherical
+    /// lenses, 1.3, 1.5, 1.8 or 2 for anamorphic ones. A squeezed lens
+    /// takes in that many times more across for the same focal length,
+    /// and its out-of-focus lights are upright ovals.
+    #[serde(default = "default_squeeze")]
+    pub squeeze: f64,
+}
+
+fn default_squeeze() -> f64 {
+    1.0
 }
 
 fn default_filmback() -> String {
@@ -116,6 +126,7 @@ impl Default for CameraDefaults {
             t_stop: None,
             iso: None,
             shutter_angle: default_shutter_angle(),
+            squeeze: default_squeeze(),
         }
     }
 }
@@ -874,6 +885,14 @@ impl Project {
         positive(&mut problems, "camera.iso", self.camera.iso);
         if !(self.camera.shutter_angle > 0.0 && self.camera.shutter_angle <= 360.0) {
             problems.push("camera.shutter_angle: must be greater than 0 and at most 360".into());
+        }
+
+        if !(1.0..=2.0).contains(&self.camera.squeeze) {
+            problems.push(
+                "camera.squeeze: must be from 1 (spherical) to 2; anamorphic lenses are 1.3, \
+                 1.5, 1.8 or 2"
+                    .into(),
+            );
         }
 
         for (name, set) in &self.sets {

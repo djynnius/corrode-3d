@@ -63,6 +63,8 @@ struct Trace {
     // 1 when some material is see-through.
     see_through: u32,
     working_from_rec709: mat3x3<f32>,
+    // x: how many times narrower the lens opening is across than up.
+    lens_shape: vec4<f32>,
     lights: array<Light, MAX_LIGHTS>,
 }
 
@@ -644,7 +646,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             let focus = origin + (trace.camera_forward + aim) * trace.focus_distance;
             let radius = sqrt(next_random(&rng)) * trace.lens_radius;
             let angle = 2.0 * PI * next_random(&rng);
-            origin += (trace.camera_right * cos(angle) + trace.camera_up * sin(angle)) * radius;
+            origin += (trace.camera_right * cos(angle) / trace.lens_shape.x + trace.camera_up * sin(angle)) * radius;
             direction = normalize(focus - origin);
         }
     }

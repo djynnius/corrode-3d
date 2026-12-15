@@ -92,6 +92,8 @@ struct TraceUniform {
     background: [f32; 3],
     see_through: u32,
     working_from_rec709: [[f32; 4]; 3],
+    /// x: how many times narrower the lens opening is across than up.
+    lens_shape: [f32; 4],
     lights: [LightUniform; MAX_LIGHTS],
 }
 
@@ -794,6 +796,12 @@ impl Tracer {
             size: [size.0 as f32, size.1 as f32],
             lens_radius: lens.map_or(0.0, |lens| lens.aperture_radius_m),
             focus_distance: lens.map_or(1.0, |lens| lens.focus_distance_m),
+            lens_shape: [
+                lens.map_or(1.0, |lens| lens.squeeze.max(1.0)),
+                0.0,
+                0.0,
+                0.0,
+            ],
             orthographic,
             mode,
             ..scene.uniform

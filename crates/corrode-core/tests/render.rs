@@ -770,6 +770,7 @@ fn things_at_the_focus_distance_stay_sharp() {
     focused.lens = Some(corrode_core::camera::ThinLens {
         aperture_radius_m: 0.5,
         focus_distance_m: 9.99,
+        squeeze: 1.0,
     });
     let with_lens = renderer
         .render_frame(&uploaded, &focused, &measured(), 64, 64)
@@ -788,6 +789,7 @@ fn things_at_the_focus_distance_stay_sharp() {
     defocused.lens = Some(corrode_core::camera::ThinLens {
         aperture_radius_m: 0.5,
         focus_distance_m: 2.0,
+        squeeze: 1.0,
     });
     let blurred = renderer
         .render_frame(&uploaded, &defocused, &measured(), 64, 64)

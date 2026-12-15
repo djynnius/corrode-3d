@@ -1,7 +1,7 @@
 //! The framing solver: from a shot described in film terms to a camera
 //! with an exact position, direction and lens, and back again.
 
-use corrode_core::camera::{Filmback, Focus};
+use corrode_core::camera::{Filmback, Focus, ThinLens};
 use corrode_core::glam::{Quat, Vec3};
 use corrode_core::scene::{Projection, View, rotation_looking_along};
 
@@ -29,17 +29,30 @@ pub struct Gate {
     pub area: Filmback,
     /// Width of the picture divided by its height.
     pub aspect: f64,
+    /// How much the lens squeezes the picture sideways onto the film: 1
+    /// unless anamorphic.
+    pub squeeze: f64,
 }
 
 impl Gate {
     pub fn of(project: &Project) -> Self {
         let filmback = filmbacks::parse(&project.camera.filmback).unwrap_or(Filmback::FULL_FRAME);
         let aspect = f64::from(project.picture.width) / f64::from(project.picture.height.max(1));
+        // An anamorphic lens fits a wide picture onto a less wide piece
+        // of film.
+        let squeeze = project.camera.squeeze.clamp(1.0, 4.0);
         Self {
             filmback,
-            area: filmback.framed(aspect),
+            area: filmback.framed(aspect / squeeze),
             aspect,
+            squeeze,
         }
+    }
+
+    /// Width in millimetres the picture would take up on the film if the
+    /// lens did not squeeze it: what sets how much it takes in across.
+    pub fn width_seen_mm(&self) -> f64 {
+        self.area.width_mm * self.squeeze
     }
 
     /// Height in metres of what the picture takes in, `distance` metres in
@@ -170,11 +183,14 @@ impl CameraState {
             projection: Projection::Perspective {
                 yfov: gate
                     .filmback
-                    .picture_vertical_fov(self.focal_length_mm, gate.aspect)
+                    .picture_vertical_fov(self.focal_length_mm, gate.aspect / gate.squeeze)
                     as f32,
                 znear: NEAR,
             },
-            lens: self.focus().map(Focus::thin_lens),
+            lens: self.focus().map(|focus| ThinLens {
+                squeeze: gate.squeeze as f32,
+                ..focus.thin_lens()
+            }),
         }
     }
 }
@@ -333,7 +349,7 @@ impl ShotCamera {
                     }
                 }
             }
-            let half_width = (gate.area.width_mm / (2.0 * camera.focal_length_mm)) as f32;
+            let half_width = (gate.width_seen_mm() / (2.0 * camera.focal_length_mm)) as f32;
             let sideways =
                 SHOULDER_IN_FRAME * half_width * BEHIND_SHOULDER * (apart + BEHIND_SHOULDER)
                     / apart;
@@ -438,7 +454,7 @@ impl ShotCamera {
             Thirds::Center => 0.0,
             Thirds::Right => 1.0,
         };
-        let half_width = gate.area.width_mm / (2.0 * camera.focal_length_mm);
+        let half_width = gate.width_seen_mm() / (2.0 * camera.focal_length_mm);
         rotation *= Quat::from_rotation_y((third * half_width / 3.0).atan() as f32);
         rotation *= Quat::from_rotation_z(-shot.dutch_deg.to_radians());
         camera.rig = Rig::Solved {
@@ -653,6 +669,59 @@ mod tests {
 
     fn close(a: f32, b: f32, tolerance: f32) -> bool {
         (a - b).abs() <= tolerance
+    }
+
+    #[test]
+    fn an_anamorphic_lens_takes_in_more_across_for_the_same_focal_length() {
+        let shot = r#"{"id": "1", "lens_mm": 40,
+            "camera": {"position": [0, 1, 5], "look_at": [0, 1, 0]}}"#;
+        let mut project = project("", shot);
+        project.picture.width = 2880;
+        project.picture.height = 1200;
+        let solve = |project: &Project| {
+            let entry = project.shots()[0];
+            let mut stage = Stage::build(&project.sets["s"], Path::new(".")).unwrap();
+            stage.pose(entry.shot, 0.0);
+            let camera = ShotCamera::resolve(project, entry.shot, &stage).unwrap();
+            Solved {
+                project: project.clone(),
+                stage,
+                camera,
+            }
+        };
+        // Spherical: a 2.4 picture is a 36 by 15 mm strip of the sensor.
+        let spherical = solve(&project);
+        let (x, _) = spherical.project(Vec3::new(5.0 * 18.0 / 40.0, 1.0, 0.0));
+        let (_, y) = spherical.project(Vec3::new(0.0, 1.0 + 5.0 * 7.5 / 40.0, 0.0));
+        assert!(close(x, 1.0, 1e-4) && close(y, 1.0, 1e-4), "{x} {y}");
+
+        // A 2x anamorphic squeezes it onto 28.8 by 24 mm: the whole
+        // height of the sensor, and as much across as a 57.6 mm wide one.
+        project.camera.squeeze = 2.0;
+        let gate = Gate::of(&project);
+        assert!((gate.area.width_mm - 28.8).abs() < 1e-9 && gate.area.height_mm == 24.0);
+        assert!((gate.width_seen_mm() - 57.6).abs() < 1e-9);
+        let squeezed = solve(&project);
+        let (x, _) = squeezed.project(Vec3::new(5.0 * 28.8 / 40.0, 1.0, 0.0));
+        let (_, y) = squeezed.project(Vec3::new(0.0, 1.0 + 5.0 * 12.0 / 40.0, 0.0));
+        assert!(close(x, 1.0, 1e-4) && close(y, 1.0, 1e-4), "{x} {y}");
+        // The renderers are told, so that blur comes out oval.
+        let lens = squeezed.state(0.0).view(&gate).lens;
+        assert!(lens.is_none_or(|lens| lens.squeeze == 2.0));
+        let report = crate::query::camera_report(&squeezed.state(0.0), &gate);
+        let across = 2.0 * (28.8_f64 / 40.0).atan().to_degrees();
+        assert!((report.horizontal_fov_deg - across).abs() < 1e-6);
+        assert_eq!(report.squeeze, 2.0);
+
+        // Only real squeezes are taken.
+        let text = serde_json::to_string(&project)
+            .unwrap()
+            .replace("\"squeeze\":2.0", "\"squeeze\":3.0");
+        let problems = Project::from_json(&text).unwrap_err();
+        assert!(
+            problems[0].starts_with("camera.squeeze: must be from 1"),
+            "{problems:?}"
+        );
     }
 
     #[test]

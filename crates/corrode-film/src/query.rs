@@ -28,6 +28,9 @@ pub struct CameraReport {
     pub picture_area_mm: [f64; 2],
     pub horizontal_fov_deg: f64,
     pub vertical_fov_deg: f64,
+    /// How much the lens squeezes the picture sideways: 1 unless
+    /// anamorphic.
+    pub squeeze: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -136,7 +139,7 @@ fn luminance(color: [f32; 3]) -> f64 {
     0.2126 * f64::from(color[0]) + 0.7152 * f64::from(color[1]) + 0.0722 * f64::from(color[2])
 }
 
-fn camera_report(state: &CameraState, gate: &Gate) -> CameraReport {
+pub(crate) fn camera_report(state: &CameraState, gate: &Gate) -> CameraReport {
     let forward = state.forward();
     let right = state.rotation * Vec3::X;
     // With no roll the camera's right is level. Roll is how far it dips.
@@ -150,8 +153,10 @@ fn camera_report(state: &CameraState, gate: &Gate) -> CameraReport {
         focal_length_mm: state.focal_length_mm,
         filmback_mm: [gate.filmback.width_mm, gate.filmback.height_mm],
         picture_area_mm: [gate.area.width_mm, gate.area.height_mm],
-        horizontal_fov_deg: gate.area.horizontal_fov_deg(state.focal_length_mm),
+        horizontal_fov_deg: (2.0 * (gate.width_seen_mm() / (2.0 * state.focal_length_mm)).atan())
+            .to_degrees(),
         vertical_fov_deg: gate.area.vertical_fov_deg(state.focal_length_mm),
+        squeeze: gate.squeeze,
     }
 }
 

@@ -256,7 +256,7 @@ pub fn run(args: &MatchArgs) -> Result<Matched, String> {
     let mut marks = Marks {
         width,
         height,
-        known_width_over_focal: file.lens_mm.map(|lens| gate.area.width_mm / lens),
+        known_width_over_focal: file.lens_mm.map(|lens| gate.width_seen_mm() / lens),
         ..Marks::default()
     };
     if file
@@ -317,7 +317,7 @@ pub fn run(args: &MatchArgs) -> Result<Matched, String> {
             gate.aspect
         ));
     }
-    let lens_mm = pose.focal_px / width * gate.area.width_mm;
+    let lens_mm = pose.focal_px / width * gate.width_seen_mm();
     if !(4.0..=2000.0).contains(&lens_mm) {
         warnings.push(format!(
             "a {lens_mm:.0} mm lens is not a likely one; check the marks, or give the lens"

@@ -605,10 +605,12 @@ fn a_wide_lens_blurs_what_is_out_of_focus_as_the_preview_does() {
         Some(ThinLens {
             aperture_radius_m: 0.15,
             focus_distance_m: 2.0,
+            squeeze: 1.0,
         }),
         Some(ThinLens {
             aperture_radius_m: 0.15,
             focus_distance_m: 6.0,
+            squeeze: 1.0,
         }),
     ] {
         view.lens = lens;
@@ -648,6 +650,82 @@ fn a_wide_lens_blurs_what_is_out_of_focus_as_the_preview_does() {
     assert!(apart < 2.5, "renderers differ by {apart}");
     // Focused on the floor, it is as good as sharp.
     assert!(difference(&sharp.0, &focused.0) < 1.5);
+}
+
+#[test]
+fn an_anamorphic_lens_blurs_into_upright_ovals_in_both_renderers() {
+    let Some(gpu) = open_gpu() else { return };
+    // A small white square on a black floor, well out of focus.
+    let mut scene = floor_scene(matte(0.0));
+    let white = scene.add_material(matte(1.0));
+    scene.add_mesh(
+        shapes::plane(0.3, 0.3).with_material(white),
+        Transform::from_translation(Vec3::new(0.0, 0.01, 0.0)),
+    );
+    scene.add_light(sun(2.0), straight_down());
+    let mut view = View {
+        position: Vec3::new(0.0, 6.0, 0.0),
+        projection: Projection::Perspective {
+            yfov: 0.5,
+            znear: 0.1,
+        },
+        ..camera_view(&scene)
+    };
+    // How far the lit patch spreads across and up the picture.
+    let spread = |frame: &Frame| {
+        let (mut total, mut across, mut up) = (0.0, 0.0, 0.0);
+        // What the floor alone comes to, taken from a corner.
+        let floor = linear(frame.rgba[(2 * 64 + 2) * 4 + 1]) + 0.004;
+        for y in 0..64 {
+            for x in 0..64 {
+                let weight = (linear(frame.rgba[(y * 64 + x) * 4 + 1]) - floor).max(0.0);
+                total += weight;
+                across += weight * (x as f64 - 31.5).powi(2);
+                up += weight * (y as f64 - 31.5).powi(2);
+            }
+        }
+        ((across / total).sqrt(), (up / total).sqrt())
+    };
+
+    let tracer = Tracer::new(&gpu);
+    let uploaded = tracer.upload(&scene).unwrap();
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+    let preview_scene = renderer.upload(&scene);
+    for squeeze in [1.0, 2.0] {
+        view.lens = Some(ThinLens {
+            aperture_radius_m: 0.2,
+            focus_distance_m: 2.0,
+            squeeze,
+        });
+        let mut picture = tracer.begin(64, 64).unwrap();
+        tracer.advance(&mut picture, &uploaded, &view, &direct_only(), 256);
+        let traced = renderer
+            .develop_frame(picture.average(), &measured(), 64, 64)
+            .unwrap();
+        let settings = RenderSettings {
+            lens_samples: 256,
+            ..measured()
+        };
+        let previewed = renderer
+            .render_frame(&preview_scene, &view, &settings, 64, 64)
+            .unwrap();
+        for (name, frame) in [("traced", &traced), ("previewed", &previewed)] {
+            let (across, up) = spread(frame);
+            if squeeze == 1.0 {
+                assert!(
+                    (across / up - 1.0).abs() < 0.08,
+                    "{name}: round, but {across} by {up}"
+                );
+            } else {
+                // The blur is half as wide as it is tall; the square
+                // itself keeps the patch from being quite that narrow.
+                assert!(
+                    across / up > 0.5 && across / up < 0.68,
+                    "{name}: oval, but {across} by {up}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
