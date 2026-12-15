@@ -1388,3 +1388,152 @@ fn serves_its_commands_as_tools_over_mcp() {
     assert!(server.wait().unwrap().success());
     std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn matches_a_camera_to_marks_on_a_picture() {
+    let project = example_project("match", |project| {
+        project["sequences"][0]["scenes"][0]["shots"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "id": "M1", "seconds": 1, "size": "wide" }));
+    });
+    let folder = project.parent().unwrap().to_owned();
+    // Where shot 1B's camera is, and so where it sees things.
+    let truth = json(&corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "1B",
+        "--json",
+    ]));
+    let camera = &truth["camera"];
+    let number = |value: &Value| value.as_f64().unwrap();
+    let at = [0, 1, 2].map(|i| number(&camera["position"][i]));
+    let ahead = [0, 1, 2].map(|i| number(&camera["looks_along"][i]));
+    let (width, height) = (1920.0, 804.0);
+    let focal = number(&camera["focal_length_mm"]) / number(&camera["picture_area_mm"][0]) * width;
+    // The camera is level: right is ahead turned a quarter round.
+    let across = (ahead[0] * ahead[0] + ahead[2] * ahead[2]).sqrt();
+    let right = [-ahead[2] / across, 0.0, ahead[0] / across];
+    let up = [
+        right[1] * ahead[2] - right[2] * ahead[1],
+        right[2] * ahead[0] - right[0] * ahead[2],
+        right[0] * ahead[1] - right[1] * ahead[0],
+    ];
+    let seen = |world: [f64; 3]| {
+        let to = [0, 1, 2].map(|i| world[i] - at[i]);
+        let dot = |axis: [f64; 3]| (0..3).map(|i| to[i] * axis[i]).sum::<f64>();
+        [
+            (width / 2.0 + focal * dot(right) / dot(ahead)).round(),
+            (height / 2.0 - focal * dot(up) / dot(ahead)).round(),
+        ]
+    };
+    let marks = serde_json::json!({
+        "size": [width, height],
+        "points": [
+            { "name": "counter left", "image": seen([-2.0, 1.0, -2.2]), "world": [-2, 1, -2.2] },
+            { "name": "counter right", "image": seen([2.0, 1.0, -2.2]), "world": [2, 1, -2.2] },
+            { "name": "counter foot", "image": seen([2.0, 0.0, -2.2]), "world": [2, 0, -2.2] },
+            { "name": "wall top", "image": seen([-4.0, 3.0, -3.0]), "world": [-4, 3, -3] },
+            { "name": "cup", "image": seen([0.5, 1.1, -2.4]), "object": "cup", "world": [0, 0.1, 0] },
+            { "name": "Joe's feet", "image": seen([0.7, 0.0, 0.5]), "object": "JOE" },
+        ],
+        "lines": [{
+            "name": "wall foot",
+            "image": [seen([-3.0, 0.0, -3.0]), seen([1.0, 0.0, -3.0])],
+            "world": [{ "world": [-4, 0, -3] }, { "world": [4, 0, -3] }],
+        }],
+    });
+    let check = folder.join("check.png");
+    let output = corrode(&[
+        "match",
+        project.to_str().unwrap(),
+        &marks.to_string(),
+        "--shot",
+        "M1",
+        "--apply",
+        "-o",
+        check.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    // Marks rounded to whole pixels still give the camera to the
+    // centimetre and the lens to a fraction of a millimetre.
+    for axis in 0..3 {
+        let found = number(&report["camera"]["position"][axis]);
+        assert!((found - at[axis]).abs() < 0.03, "{found} not {}", at[axis]);
+    }
+    assert!((number(&report["camera"]["lens_mm"]) - 35.0).abs() < 0.4);
+    assert!(number(&report["camera"]["dutch_deg"]).abs() < 0.2);
+    assert!(number(&report["rms_px"]) < 1.0);
+    assert_eq!(report["marks"].as_array().unwrap().len(), 7);
+    assert_eq!(report["marks"][4]["name"], "cup");
+    assert_eq!(report["marks"][6]["name"], "wall foot");
+    assert_eq!(report["applied_to"], "M1");
+    let sheet = Frame::from_png(&std::fs::read(&check).unwrap()).unwrap();
+    assert_eq!((sheet.width, sheet.height), (1920, 804));
+
+    // The shot now has the camera, and what would have placed one is
+    // gone, with a word about it.
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("matched camera: size")
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    let shot = &written["sequences"][0]["scenes"][0]["shots"][6];
+    assert_eq!(shot["camera"]["position"], report["camera"]["position"]);
+    assert_eq!(shot["lens_mm"], report["camera"]["lens_mm"]);
+    assert_eq!(shot.get("size"), None);
+    // And so it sees what 1B sees.
+    let matched = json(&corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "M1",
+        "--json",
+    ]));
+    for axis in 0..3 {
+        let looks = number(&matched["camera"]["looks_along"][axis]);
+        assert!((looks - ahead[axis]).abs() < 0.01);
+    }
+
+    // Too few marks, and marks on what is not there, are refused.
+    let few = corrode(&[
+        "match",
+        project.to_str().unwrap(),
+        r#"{"size":[100,100],"points":[{"image":[1,2],"world":[0,0,0]}]}"#,
+        "--json",
+    ]);
+    assert!(
+        json(&few)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Mark at least 4 points or give the lens")
+    );
+    let nobody = corrode(&[
+        "match",
+        project.to_str().unwrap(),
+        r#"{"size":[100,100],"points":[{"image":[1,2],"object":"nobody"}]}"#,
+        "--json",
+    ]);
+    assert!(
+        json(&nobody)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no object \"nobody\"")
+    );
+    let unsized_marks = corrode(&[
+        "match",
+        project.to_str().unwrap(),
+        r#"{"points":[]}"#,
+        "--json",
+    ]);
+    assert!(
+        json(&unsized_marks)["error"]
+            .as_str()
+            .unwrap()
+            .contains("\"size\"")
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}

@@ -8,6 +8,7 @@ mod doctor;
 mod film;
 mod filmbacks;
 mod inspect;
+mod matchcam;
 mod mcp;
 mod reference;
 mod refs;
@@ -86,6 +87,25 @@ enum Command {
     /// Render a shot and put it next to its reference: side by side, one
     /// over the other, and where they differ.
     Compare(Box<CompareArgs>),
+    /// Work out where a camera stood from marks on a picture
+    ///
+    /// The marks say where a few places in the picture are in the world:
+    /// floor corners, a door frame, the foot and top of something of known
+    /// height. At least four points are needed, or three with the lens
+    /// known; an edge marked anywhere along it counts as one point. They
+    /// are JSON, in a file or given as they are:
+    ///
+    ///   {"image": "still.jpg", "lens_mm": 35,
+    ///    "points": [{"name": "door foot", "image": [412, 880], "world": [1, 0, -5]},
+    ///               {"image": [960, 300], "object": "MARA", "world": [0, 1.7, 0]}],
+    ///    "lines": [{"image": [[0, 700], [1900, 640]],
+    ///               "world": [{"world": [0, 0, -5]}, {"world": [4, 0, -5]}]}]}
+    ///
+    /// "image" positions are pixels from the picture's top left. "world"
+    /// is in metres; with "object" it is measured from where that object
+    /// stands on the set. Leave "lens_mm" out to have it found.
+    #[command(name = "match", verbatim_doc_comment)]
+    Match(MatchArgs),
     /// Serve these commands as tools over the Model Context Protocol, on
     /// standard input and output.
     Mcp,
@@ -238,6 +258,24 @@ struct FramesArgs {
     /// Frames across the contact sheet.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=20))]
     columns: u32,
+}
+
+#[derive(clap::Args)]
+struct MatchArgs {
+    /// The project the camera is for
+    project: PathBuf,
+    /// The marks: a JSON file, or the JSON itself
+    marks: String,
+    /// The shot the picture is of: its set gives the marks' objects, and
+    /// its first reference is the picture if the marks name none
+    #[arg(long)]
+    shot: Option<String>,
+    /// Write the camera found into the shot
+    #[arg(long, requires = "shot")]
+    apply: bool,
+    /// Write the picture with the marks drawn on it, to check by eye
+    #[arg(short, long)]
+    output: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -679,6 +717,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Shotlist(ShotlistCommand::Video(args)) => done(refs::shotlist_video(&args)),
         Command::Frames(args) => done(refs::frames(&args)),
         Command::Compare(args) => done(refs::compare(*args)),
+        Command::Match(args) => done(matchcam::run(&args)),
         Command::Mcp => Err("the tool server cannot be started from within itself".into()),
     }
 }

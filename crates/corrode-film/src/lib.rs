@@ -7,6 +7,7 @@ pub mod burnin;
 pub mod compare;
 pub mod figure;
 pub mod filmbacks;
+pub mod matching;
 pub mod panels;
 pub mod project;
 pub mod query;

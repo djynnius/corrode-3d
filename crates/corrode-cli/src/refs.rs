@@ -24,7 +24,7 @@ use crate::{
 
 /// A project file being changed. It is kept as plain JSON so that what
 /// its writer put there stays as they put it.
-struct Draft {
+pub(crate) struct Draft {
     path: PathBuf,
     value: Value,
     /// Whether the file is new.
@@ -33,7 +33,7 @@ struct Draft {
 
 impl Draft {
     /// Open a project, or start one if there is none at the path.
-    fn open(path: &Path, make: bool) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path, make: bool) -> Result<Self, String> {
         if !path.exists() && make {
             let name = path.file_stem().map_or("Untitled".into(), |stem| {
                 stem.to_string_lossy().into_owned()
@@ -86,6 +86,21 @@ impl Draft {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .expect("checked on loading")
+    }
+
+    /// A shot by its name, to change.
+    pub(crate) fn shot(&mut self, id: &str) -> Option<&mut Map<String, Value>> {
+        let mut found = None;
+        for sequence in self.sequences() {
+            for scene in sequence["scenes"].as_array_mut().into_iter().flatten() {
+                for shot in scene["shots"].as_array_mut().into_iter().flatten() {
+                    if shot["id"].as_str() == Some(id) {
+                        found = shot.as_object_mut();
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Every shot id in the project.
@@ -208,7 +223,7 @@ impl Draft {
     }
 
     /// Check the project as changed and write it.
-    fn save(&self) -> Result<(), String> {
+    pub(crate) fn save(&self) -> Result<(), String> {
         let text =
             serde_json::to_string_pretty(&self.value).expect("JSON always serialises") + "\n";
         Project::from_json(&text).map_err(|problems| {

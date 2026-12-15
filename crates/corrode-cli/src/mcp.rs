@@ -318,6 +318,23 @@ const TOOLS: &[Tool] = &[
         size: &[],
     },
     Tool {
+        name: "corrode_match",
+        about: "Work out where the camera stood in a reference picture, from marks you make on it: the pixel position of a few places and where each is in the world in metres (floor corners, a door frame, the foot and top of something of known height). Needs four points, or three with the lens known; an edge marked anywhere along it counts as one point. Returns the camera's position, direction and lens, how far off each mark is, and the picture with marks drawn on it: green where you made them, red where the camera puts them. With apply it writes the camera into the shot; then compare the shot with its reference.",
+        command: &["match"],
+        fields: &[
+            PROJECT,
+            must(
+                "marks",
+                Kind::Text,
+                "JSON, or the path of a JSON file: {\"image\": \"still.jpg\", \"lens_mm\": 35, \"points\": [{\"name\": \"door foot\", \"image\": [412, 880], \"world\": [1, 0, -5]}, {\"image\": [960, 300], \"object\": \"MARA\", \"world\": [0, 1.7, 0]}], \"lines\": [{\"image\": [[0, 700], [1900, 640]], \"world\": [{\"world\": [0, 0, -5]}, {\"world\": [4, 0, -5]}]}]}. image positions are pixels from the top left; world is metres, measured from the object if one is named. Leave out image to use the shot's reference, and lens_mm to have the lens found.",
+            ),
+            may("shot", Kind::Text, "The shot the picture is of."),
+            may("apply", Kind::Flag, "Write the camera found into the shot."),
+        ],
+        writes: Writes::Picture,
+        size: &[],
+    },
+    Tool {
         name: "corrode_shotlist_images",
         about: "Split storyboard sheets or photographed shot lists into panels and make one shot stub for each, in reading order, with the panel attached as its reference. Each sheet comes back as an image with the panels outlined and numbered: check it, and if panels were missed give rows and columns. Then read each panel and fill in its shot.",
         command: &["shotlist", "images"],
