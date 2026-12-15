@@ -97,6 +97,31 @@ pub fn acescg_from_rec709(rgb: [f32; 3]) -> [f32; 3] {
     converted.to_array().map(|value| value as f32)
 }
 
+/// The colour of a glowing black body at a temperature in kelvin, as
+/// linear Rec.709 with a luminance of 1, for tinting lights: 3200 for
+/// tungsten, 5600 for daylight. Temperatures are held to 1667..25000 K.
+///
+/// Colours too saturated for Rec.709 (below about 1900 K) are clipped.
+pub fn rec709_from_kelvin(kelvin: f64) -> [f32; 3] {
+    // Kim et al. (2002), a fit to the Planckian locus in CIE xy.
+    let t = kelvin.clamp(1667.0, 25_000.0);
+    let x = if t <= 4000.0 {
+        -0.2661239e9 / t.powi(3) - 0.2343589e6 / t.powi(2) + 0.8776956e3 / t + 0.179910
+    } else {
+        -3.0258469e9 / t.powi(3) + 2.1070379e6 / t.powi(2) + 0.2226347e3 / t + 0.240390
+    };
+    let y = if t <= 2222.0 {
+        -1.1063814 * x.powi(3) - 1.34811020 * x.powi(2) + 2.18555832 * x - 0.20219683
+    } else if t <= 4000.0 {
+        -0.9549476 * x.powi(3) - 1.37418593 * x.powi(2) + 2.09137015 * x - 0.16748867
+    } else {
+        3.0817580 * x.powi(3) - 5.87338670 * x.powi(2) + 3.75112997 * x - 0.37001483
+    };
+    let rgb = (xyz_from_rgb(&REC709).inverse() * xy_to_xyz([x, y])).max(DVec3::ZERO);
+    let luminance = xyz_from_rgb(&REC709).row(1).dot(rgb);
+    (rgb / luminance).to_array().map(|value| value as f32)
+}
+
 /// How much each ACEScg channel adds to luminance.
 pub fn acescg_luminance_weights() -> DVec3 {
     xyz_from_rgb(&AP1).row(1)
@@ -193,5 +218,33 @@ mod tests {
         assert!((saturation(1.0, luminance) * color - color).length() < 1e-12);
         let grey = saturation(0.0, luminance) * color;
         assert!((grey - DVec3::splat(luminance.dot(color))).length() < 1e-12);
+    }
+
+    #[test]
+    fn colour_temperature() {
+        let luminance = xyz_from_rgb(&REC709).row(1);
+        // Chromaticities of a black body from the CIE 1931 observer.
+        for (kelvin, expected) in [
+            (2000.0, [0.5267, 0.4133]),
+            (3200.0, [0.4234, 0.3990]),
+            (5600.0, [0.3302, 0.3391]),
+            (6500.0, [0.3135, 0.3236]),
+            (10000.0, [0.2806, 0.2883]),
+        ] {
+            let rgb = DVec3::from(rec709_from_kelvin(kelvin).map(f64::from));
+            assert!((luminance.dot(rgb) - 1.0).abs() < 1e-6);
+            let xyz = xyz_from_rgb(&REC709) * rgb;
+            let sum = xyz.x + xyz.y + xyz.z;
+            let (x, y) = (xyz.x / sum, xyz.y / sum);
+            assert!(
+                (x - expected[0]).abs() < 1e-3 && (y - expected[1]).abs() < 1e-3,
+                "{kelvin} K gives ({x:.4}, {y:.4})"
+            );
+        }
+        // Warm light is red-heavy and cool light blue-heavy.
+        let [r, _, b] = rec709_from_kelvin(3200.0);
+        assert!(r > b * 3.0);
+        let [r, _, b] = rec709_from_kelvin(10000.0);
+        assert!(b > r);
     }
 }

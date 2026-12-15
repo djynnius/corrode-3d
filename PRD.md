@@ -227,7 +227,7 @@ These are proposed targets, to be confirmed against real hardware once a prototy
 | M0 | Skeleton | Workspace, CI on all targets, release pipeline, install script, empty APK building in CI. |
 | M1 | First frame | glTF import, preview renderer, headless still render from the CLI. |
 | M2 | Physical camera and light | Filmbacks, lenses, depth of field, photometric lights, exposure, ACES output. Accuracy tests passing. Done, except named camera models, area lights and HDR displays, which wait on later milestones. |
-| M3 | Shots | Project structure, shot grammar, framing solver, queries, keyframe animation, animatic export. |
+| M3 | Shots | Project structure, shot grammar, framing solver, queries, keyframe animation, animatic export. Done, except figure poses, skeletal animation from glTF and continuity checks, which wait on later milestones. |
 | M4 | Reference renderer | Path tracer on all backends, EXR, render passes. |
 | M5 | References | Reference attachment, shot list ingest from images and CSV, compare tools, video frame extraction, MCP server. |
 | M6 | Viewer | Desktop, Android and web viewer with timeline and reference overlay. |

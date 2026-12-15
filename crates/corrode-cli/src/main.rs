@@ -5,6 +5,7 @@
 //! single `error` field and the exit code is 1.
 
 mod doctor;
+mod film;
 mod filmbacks;
 mod inspect;
 mod render;
@@ -46,6 +47,114 @@ enum Command {
     Render(Box<RenderArgs>),
     /// List the film and sensor formats that `render --filmback` knows.
     Filmbacks,
+    /// Check a project file, and list its shots as they would be filmed.
+    Validate {
+        /// A project file.
+        project: PathBuf,
+    },
+    /// Describe one shot of a project without rendering it: where the
+    /// camera is, what is in the picture, focus and light. With --output,
+    /// also render it.
+    Shot(Box<ShotArgs>),
+    /// Render every shot of a project in order, as numbered frames with
+    /// the shot, lens and timecode written on them.
+    Animatic(Box<AnimaticArgs>),
+    /// Write a small example project to start from.
+    Example {
+        /// Where to write the project file.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Replace the file if it is already there.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the JSON Schema of the project format.
+    Schema,
+}
+
+/// Choices about how a picture looks.
+#[derive(clap::Args)]
+struct LookArgs {
+    /// Brightness adjustment in stops. Each stop doubles the light.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    exposure: f32,
+
+    /// How scene light is turned into a picture.
+    #[arg(long, value_enum, default_value_t = ToneMappingArg::Aces)]
+    tone_mapping: ToneMappingArg,
+
+    /// The display the picture is meant for.
+    #[arg(long, value_enum, default_value_t = DisplayArg::Srgb)]
+    display: DisplayArg,
+
+    /// Do not cast shadows.
+    #[arg(long)]
+    no_shadows: bool,
+}
+
+#[derive(clap::Args)]
+struct ShotArgs {
+    /// A project file.
+    project: PathBuf,
+
+    /// The shot's id.
+    shot: String,
+
+    /// Which frame of the shot, counting from 0.
+    #[arg(long, default_value_t = 0)]
+    frame: u32,
+
+    /// Render the frame to this PNG file.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Width of the picture in pixels. Defaults to the project's, or to
+    /// what keeps its shape when only --height is given.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    width: Option<u32>,
+
+    /// Height of the picture in pixels.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    height: Option<u32>,
+
+    /// How many points across the lens to render from for depth of field.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=4096))]
+    dof_samples: u32,
+
+    #[command(flatten)]
+    look: LookArgs,
+}
+
+#[derive(clap::Args)]
+struct AnimaticArgs {
+    /// A project file.
+    project: PathBuf,
+
+    /// Folder to write the frames into, as frame_000000.png onwards.
+    #[arg(short, long)]
+    output: PathBuf,
+
+    /// Also join the frames into a film file, such as animatic.mp4. Needs
+    /// ffmpeg.
+    #[arg(long)]
+    video: Option<PathBuf>,
+
+    /// Height of the pictures in pixels. The width keeps the project's
+    /// shape.
+    #[arg(long, default_value_t = 540, value_parser = clap::value_parser!(u32).range(16..))]
+    height: u32,
+
+    /// Points across the lens to render from for depth of field. The
+    /// default of 1 leaves everything sharp, which is much faster.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4096))]
+    dof_samples: u32,
+
+    /// Leave the shot, lens and timecode off the pictures.
+    #[arg(long)]
+    no_burn_in: bool,
+
+    #[command(flatten)]
+    look: LookArgs,
 }
 
 #[derive(clap::Args)]
@@ -153,29 +262,8 @@ fn shutter_angle(text: &str) -> Result<f64, String> {
     }
 }
 
-/// Read a frame rate written as a whole number, a fraction, or one of the
-/// usual decimal shorthands for the NTSC rates.
 fn frame_rate(text: &str) -> Result<FrameRate, String> {
-    let error = || "expected a frame rate such as 24, 23.976 or 30000/1001".to_string();
-    let rate = match text.trim() {
-        "23.976" | "23.98" => Some(FrameRate::FPS_23_976),
-        "29.97" => Some(FrameRate::FPS_29_97),
-        "59.94" => Some(FrameRate::FPS_59_94),
-        other => match other.split_once('/') {
-            Some((frames, seconds)) => FrameRate::new(
-                frames.trim().parse().map_err(|_| error())?,
-                seconds.trim().parse().map_err(|_| error())?,
-            ),
-            None => match other.parse::<u32>() {
-                Ok(frames) => FrameRate::new(frames, 1),
-                Err(_) => {
-                    let value = positive(other).map_err(|_| error())?;
-                    FrameRate::new((value * 1000.0).round() as u32, 1000)
-                }
-            },
-        },
-    };
-    rate.ok_or_else(error)
+    text.parse()
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -270,5 +358,10 @@ fn main() -> ExitCode {
         Command::Inspect { input } => finish(json, inspect::run(&input)),
         Command::Render(args) => finish(json, render::run(&args)),
         Command::Filmbacks => finish(json, Ok(filmbacks::run())),
+        Command::Validate { project } => finish(json, Ok(film::validate(&project))),
+        Command::Shot(args) => finish(json, film::shot(&args)),
+        Command::Animatic(args) => finish(json, film::animatic(&args)),
+        Command::Example { output, force } => finish(json, film::example(&output, force)),
+        Command::Schema => finish(json, Ok(film::schema())),
     }
 }

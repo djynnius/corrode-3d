@@ -1,0 +1,73 @@
+{
+  "corrode": 1,
+  "name": "Diner",
+  "frame_rate": "24",
+  "picture": { "width": 1920, "height": 804 },
+  "camera": { "filmback": "super-35", "lens_mm": 35, "t_stop": 2.8, "iso": 800 },
+  "sets": {
+    "diner": {
+      "surroundings": { "sky": [12, 13, 15], "ground": [5, 4.5, 4], "background": [2, 2, 2.2] },
+      "objects": [
+        { "id": "floor", "type": "floor", "size": [8, 6], "color": [0.22, 0.2, 0.18] },
+        { "id": "back wall", "type": "wall", "length": 8, "height": 3, "position": [0, 0, -3], "color": [0.55, 0.5, 0.42] },
+        { "id": "side wall", "type": "wall", "length": 6, "height": 3, "position": [-4, 0, 0], "rotation_deg": [0, 90, 0], "color": [0.55, 0.5, 0.42] },
+        { "id": "counter", "type": "box", "size": [4, 1, 0.6], "position": [0, 0, -2.5], "color": [0.35, 0.12, 0.1], "roughness": 0.35 },
+        { "id": "cup", "type": "box", "size": [0.08, 0.1, 0.08], "position": [0.5, 1, -2.4], "color": [0.9, 0.9, 0.85] },
+        { "id": "MARA", "type": "figure", "height": 1.68, "position": [-0.7, 0, 0.5], "rotation_deg": [0, 90, 0], "color": [0.5, 0.2, 0.2] },
+        { "id": "JOE", "type": "figure", "height": 1.83, "position": [0.7, 0, 0.5], "rotation_deg": [0, -90, 0], "color": [0.2, 0.28, 0.45] }
+      ],
+      "lights": [
+        { "id": "key", "type": "spot", "position": [2.5, 2.6, 3], "aim": [-0.7, 1.5, 0.5], "candela": 2500, "cone_deg": 50, "kelvin": 5600 },
+        { "id": "pendant", "type": "point", "position": [0, 2.4, 0.5], "lumens": 1500, "kelvin": 4000 },
+        { "id": "window", "type": "sun", "position": [-6, 5, 4], "aim": [0, 1, 0], "lux": 60, "kelvin": 6500 }
+      ]
+    }
+  },
+  "sequences": [
+    {
+      "name": "Opening",
+      "scenes": [
+        {
+          "name": "1",
+          "set": "diner",
+          "notes": "Mara finds Joe at the counter.",
+          "shots": [
+            {
+              "id": "1A",
+              "notes": "Mara crosses to Joe. The camera watches from the open side of the room.",
+              "seconds": 3,
+              "subject": "MARA",
+              "lens_mm": 24,
+              "camera": { "position": [1.5, 1.4, 4.5] },
+              "action": [
+                {
+                  "object": "MARA",
+                  "position": { "keys": [
+                    { "frame": 0, "value": [-3.2, 0, 2.2], "ease": "smooth" },
+                    { "frame": 60, "value": [-0.7, 0, 0.5] }
+                  ] }
+                }
+              ]
+            },
+            { "id": "1B", "notes": "Two-shot once she arrives.", "seconds": 2.5, "subject": "MARA", "with": "JOE", "size": "cowboy" },
+            { "id": "1C", "notes": "Over Joe's shoulder onto Mara.", "seconds": 2.5, "subject": "MARA", "foreground": "JOE", "size": "medium-close-up" },
+            { "id": "1D", "notes": "Reverse, over Mara onto Joe.", "seconds": 2.5, "subject": "JOE", "foreground": "MARA", "size": "medium-close-up" },
+            {
+              "id": "1E",
+              "notes": "Slow push in on Mara as she decides.",
+              "seconds": 3,
+              "subject": "MARA",
+              "size": "close-up",
+              "side": "three-quarter-right",
+              "thirds": "left",
+              "lens_mm": 50,
+              "t_stop": 2,
+              "move": { "type": "push-in", "distance_m": 0.4 }
+            },
+            { "id": "1F", "notes": "The cup, untouched.", "seconds": 2, "subject": "cup", "size": "insert", "angle": "high", "side": "three-quarter-left", "lens_mm": 85 }
+          ]
+        }
+      ]
+    }
+  ]
+}

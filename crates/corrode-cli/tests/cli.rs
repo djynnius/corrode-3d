@@ -321,3 +321,242 @@ fn camera_settings_that_do_not_add_up_are_refused() {
     }
     assert!(!std::path::Path::new(picture).exists());
 }
+
+/// Write the example project into a scratch folder, after changing it.
+fn example_project(name: &str, change: impl Fn(&mut Value)) -> PathBuf {
+    let folder = scratch(name);
+    let path = folder.join("project.json");
+    let output = corrode(&["example", "--output", path.to_str().unwrap(), "--force"]);
+    assert!(output.status.success());
+    let mut project: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut project);
+    std::fs::write(&path, project.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn the_example_project_validates_and_lists_its_shots() {
+    let path = example_project("validate", |_| {});
+    // It will not be written over unless asked.
+    let again = corrode(&["example", "--output", path.to_str().unwrap(), "--json"]);
+    assert!(!again.status.success());
+    assert!(json(&again)["error"].as_str().unwrap().contains("--force"));
+
+    let output = corrode(&["validate", path.to_str().unwrap(), "--json"]);
+    assert!(output.status.success());
+    let report = json(&output);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["frames"], 372);
+    let shots = report["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 6);
+    assert_eq!(shots[2]["id"], "1C");
+    assert_eq!(shots[2]["timecode"], "01:00:05:12");
+    assert_eq!(shots[2]["size"], "medium-close-up");
+    assert!(shots[2]["notes"][0].as_str().unwrap().contains("mm lens"));
+}
+
+#[test]
+fn validate_names_what_is_wrong_and_fails() {
+    let path = example_project("invalid", |project| {
+        project["sequences"][0]["scenes"][0]["shots"][1]["subject"] = "MARIA".into();
+        project["sets"]["diner"]["objects"][3]["size"] = serde_json::json!([4]);
+    });
+    let output = corrode(&["validate", path.to_str().unwrap(), "--json"]);
+    assert!(!output.status.success());
+    let report = json(&output);
+    assert_eq!(report["ok"], false);
+    let problems: Vec<&str> = report["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|problem| problem.as_str().unwrap())
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("shot \"1B\"") && p.contains("MARIA"))
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("\"counter\"") && p.contains("[width, height, depth]"))
+    );
+
+    // A wall put between the camera and its subject is found by the solver.
+    let path = example_project("blocked", |project| {
+        project["sets"]["diner"]["objects"].as_array_mut().unwrap().push(serde_json::json!(
+            {"id": "screen", "type": "wall", "length": 3, "height": 2.5, "position": [0, 0, 2.5]}
+        ));
+    });
+    let output = corrode(&["validate", path.to_str().unwrap(), "--json"]);
+    assert!(!output.status.success());
+    let report = json(&output);
+    let problem = report["shots"][1]["problems"][0].as_str().unwrap();
+    assert!(
+        problem.contains("\"screen\" is between the camera and \"MARA\""),
+        "{problem}"
+    );
+}
+
+#[test]
+fn describes_a_shot_without_rendering_it() {
+    let path = example_project("describe", |_| {});
+    let output = corrode(&[
+        "shot",
+        path.to_str().unwrap(),
+        "1E",
+        "--frame",
+        "71",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(&output);
+    assert_eq!(report["shot"], "1E");
+    assert_eq!(report["frame"], 71);
+    assert_eq!(report["timecode"], "01:00:13:11");
+    assert_eq!(report["camera"]["focal_length_mm"], 50.0);
+    assert_eq!(report["subject"]["id"], "MARA");
+    assert_eq!(report["subject"]["in_focus"], true);
+    assert_eq!(report["exposure"]["key"], "key");
+    assert!(report["picture"].is_null());
+    // By the last frame the push-in has brought the camera 0.4 m closer.
+    let first = json(&corrode(&["shot", path.to_str().unwrap(), "1E", "--json"]));
+    let travelled = first["subject"]["distance_m"].as_f64().unwrap()
+        - report["subject"]["distance_m"].as_f64().unwrap();
+    assert!((travelled - 0.4).abs() < 0.01, "{travelled}");
+    // MARA is in the picture and not hidden.
+    let mara = report["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|object| object["id"] == "MARA")
+        .unwrap();
+    assert!(mara["in_picture"].as_f64().unwrap() > 0.1);
+
+    let missing = corrode(&["shot", path.to_str().unwrap(), "9Z", "--json"]);
+    assert!(
+        json(&missing)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Shots: 1A, 1B")
+    );
+    let late = corrode(&[
+        "shot",
+        path.to_str().unwrap(),
+        "1F",
+        "--frame",
+        "48",
+        "--json",
+    ]);
+    assert!(
+        json(&late)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no frame 48")
+    );
+}
+
+#[test]
+fn renders_a_shot_and_an_animatic() {
+    if !can_render() {
+        return;
+    }
+    let path = example_project("film", |project| {
+        // Two short shots: one where a person walks, one that holds still.
+        let shots = project["sequences"][0]["scenes"][0]["shots"]
+            .as_array_mut()
+            .unwrap();
+        shots.truncate(2);
+        for shot in shots {
+            shot.as_object_mut().unwrap().remove("seconds");
+            shot["frames"] = 3.into();
+        }
+    });
+    let folder = path.parent().unwrap();
+    let still = folder.join("still.png");
+    let output = corrode(&[
+        "shot",
+        path.to_str().unwrap(),
+        "1B",
+        "--output",
+        still.to_str().unwrap(),
+        "--height",
+        "67",
+        "--dof-samples",
+        "4",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(&output);
+    // The width keeps the project's 1920 x 804 shape.
+    assert_eq!(report["picture"]["width"], 160);
+    assert_eq!(report["picture"]["lens_samples"], 4);
+    let frame = Frame::from_png(&std::fs::read(&still).unwrap()).unwrap();
+    assert_eq!((frame.width, frame.height), (160, 67));
+
+    let frames = folder.join("frames");
+    let output = corrode(&[
+        "animatic",
+        path.to_str().unwrap(),
+        "--output",
+        frames.to_str().unwrap(),
+        "--height",
+        "180",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(&output);
+    assert_eq!(report["frames"], 6);
+    assert_eq!(
+        (report["width"].as_u64(), report["height"].as_u64()),
+        (Some(430), Some(180))
+    );
+    // The walk is rendered every frame; the held shot once.
+    assert_eq!(report["shots"][0]["rendered"], 3);
+    assert_eq!(report["shots"][1]["rendered"], 1);
+    let read = |number: u32| {
+        let file = frames.join(format!("frame_{number:06}.png"));
+        Frame::from_png(&std::fs::read(file).unwrap()).unwrap()
+    };
+    assert!(!frames.join("frame_000006.png").exists());
+    // The walk changes the picture from frame to frame.
+    assert!(read(0).rgba != read(2).rgba);
+    // The held shot differs only where the timecode is written.
+    let (a, b) = (read(3), read(5));
+    let differing = a
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(index, _)| (index as u32 % a.width, index as u32 / a.width))
+        .collect::<Vec<_>>();
+    assert!(!differing.is_empty());
+    assert!(
+        differing.iter().all(|(x, y)| *x > 300 && *y > 165),
+        "{differing:?}"
+    );
+}
+
+#[test]
+fn prints_the_schema() {
+    let output = corrode(&["schema"]);
+    assert!(output.status.success());
+    let schema = json(&output);
+    assert_eq!(schema["title"], "Project");
+    assert!(schema["properties"]["sequences"].is_object());
+}

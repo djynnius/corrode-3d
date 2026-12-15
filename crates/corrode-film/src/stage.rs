@@ -1,0 +1,739 @@
+//! A set made ready to film: its objects and lights as an engine scene,
+//! with what is needed to ask where things are and what is in the way.
+
+use std::path::Path;
+
+use corrode_core::color;
+use corrode_core::glam::{EulerRot, Mat4, Quat, Vec3};
+use corrode_core::gltf_import;
+use corrode_core::scene::{
+    Bounds, Environment, Light, LightKind, Material, Mesh, Node, Scene, Transform,
+};
+use corrode_core::shapes;
+
+use crate::figure;
+use crate::project::{LightSpec, LightType, Object, ObjectType, Set, Shot};
+
+/// An object of the set, placed.
+#[derive(Clone, Debug)]
+pub struct StageObject {
+    pub id: String,
+    /// The scene node that places the object.
+    pub node: usize,
+    /// Stature in metres, for figures.
+    pub figure_height: Option<f32>,
+    /// Where the set puts the object, before any shot moves it.
+    rest_position: Vec3,
+    rest_rotation_deg: Vec3,
+    scale: f32,
+    /// Where it is now.
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+    /// The object's surface, relative to its node.
+    triangles: Vec<[Vec3; 3]>,
+    /// The box around the object, relative to its node.
+    local_bounds: Bounds,
+}
+
+/// A light of the set, in the terms needed to work out exposure.
+#[derive(Clone, Debug)]
+pub struct StageLight {
+    pub id: String,
+    pub kind: LightType,
+    pub position: Vec3,
+    /// The way the light shines.
+    pub direction: Vec3,
+    /// Lux for a sun, candela otherwise.
+    pub intensity: f32,
+    /// Linear Rec.709.
+    pub color: [f32; 3],
+    /// Cosines of the half-angles where a spot is at full strength and
+    /// where it ends.
+    pub cone: Option<(f32, f32)>,
+}
+
+/// A set ready to film.
+pub struct Stage {
+    pub scene: Scene,
+    pub objects: Vec<StageObject>,
+    pub lights: Vec<StageLight>,
+    /// Things that were assumed or left out while building the set.
+    pub warnings: Vec<String>,
+}
+
+fn rotation(degrees: Vec3) -> Quat {
+    Quat::from_euler(
+        EulerRot::YXZ,
+        degrees.y.to_radians(),
+        degrees.x.to_radians(),
+        degrees.z.to_radians(),
+    )
+}
+
+/// Move a mesh so that what was its centre sits `offset` away.
+fn shifted(mut mesh: Mesh, offset: Vec3) -> Mesh {
+    for primitive in &mut mesh.primitives {
+        for vertex in &mut primitive.vertices {
+            vertex.position = (Vec3::from(vertex.position) + offset).to_array();
+        }
+    }
+    mesh
+}
+
+fn triangles_of(mesh: &Mesh, matrix: Mat4, into: &mut Vec<[Vec3; 3]>) {
+    for primitive in &mesh.primitives {
+        let point =
+            |index: usize| matrix.transform_point3(Vec3::from(primitive.vertices[index].position));
+        if primitive.indices.is_empty() {
+            for start in (0..primitive.vertices.len() / 3).map(|triangle| triangle * 3) {
+                into.push([point(start), point(start + 1), point(start + 2)]);
+            }
+        } else {
+            for triangle in primitive.indices.as_chunks::<3>().0 {
+                into.push(triangle.map(|index| point(index as usize)));
+            }
+        }
+    }
+}
+
+fn bounds_of(triangles: &[[Vec3; 3]]) -> Bounds {
+    let mut bounds = Bounds {
+        min: Vec3::splat(f32::MAX),
+        max: Vec3::splat(f32::MIN),
+    };
+    for point in triangles.iter().flatten() {
+        bounds.min = bounds.min.min(*point);
+        bounds.max = bounds.max.max(*point);
+    }
+    if triangles.is_empty() {
+        bounds = Bounds {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        };
+    }
+    bounds
+}
+
+/// Where along the way from `from` to `to` a triangle is crossed, as a
+/// fraction of the way.
+fn crossing(from: Vec3, to: Vec3, triangle: &[Vec3; 3]) -> Option<f32> {
+    // Moller and Trumbore's ray and triangle test.
+    let direction = to - from;
+    let edge1 = triangle[1] - triangle[0];
+    let edge2 = triangle[2] - triangle[0];
+    let p = direction.cross(edge2);
+    let determinant = edge1.dot(p);
+    if determinant.abs() < 1e-12 {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let offset = from - triangle[0];
+    let u = offset.dot(p) * inverse;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = offset.cross(edge1);
+    let v = direction.dot(q) * inverse;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = edge2.dot(q) * inverse;
+    (0.0..=1.0).contains(&t).then_some(t)
+}
+
+/// Whether the way from `from` to `to` passes through a box.
+fn crosses_box(from: Vec3, to: Vec3, bounds: &Bounds) -> bool {
+    let direction = to - from;
+    let (mut enter, mut leave) = (0.0_f32, 1.0_f32);
+    for axis in 0..3 {
+        if direction[axis].abs() < 1e-12 {
+            if from[axis] < bounds.min[axis] || from[axis] > bounds.max[axis] {
+                return false;
+            }
+        } else {
+            let a = (bounds.min[axis] - from[axis]) / direction[axis];
+            let b = (bounds.max[axis] - from[axis]) / direction[axis];
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+    }
+    enter <= leave
+}
+
+impl StageObject {
+    /// The matrix placing the object in the world.
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(self.scale),
+            rotation(self.rotation_deg),
+            self.position,
+        )
+    }
+
+    /// The box around the object in the world.
+    pub fn bounds(&self) -> Bounds {
+        let matrix = self.matrix();
+        let mut bounds = Bounds {
+            min: Vec3::splat(f32::MAX),
+            max: Vec3::splat(f32::MIN),
+        };
+        for corner in self.local_bounds.corners() {
+            let corner = matrix.transform_point3(corner);
+            bounds.min = bounds.min.min(corner);
+            bounds.max = bounds.max.max(corner);
+        }
+        bounds
+    }
+
+    /// The direction the object faces, level with the floor.
+    pub fn facing(&self) -> Vec3 {
+        let facing = rotation(self.rotation_deg) * Vec3::Z;
+        Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::Z)
+    }
+
+    /// About `count` points spread evenly over the object's surface, in
+    /// the world. The same points every time.
+    pub fn sample_points(&self, count: usize) -> Vec<Vec3> {
+        let matrix = self.matrix();
+        let area = |triangle: &[Vec3; 3]| {
+            (triangle[1] - triangle[0])
+                .cross(triangle[2] - triangle[0])
+                .length()
+                * 0.5
+        };
+        let total: f32 = self.triangles.iter().map(area).sum();
+        if total <= 0.0 {
+            return Vec::new();
+        }
+        // A sequence that fills a square evenly however many are taken.
+        let halton = |mut index: u32, base: u32| {
+            let (mut value, mut step) = (0.0_f32, 1.0 / base as f32);
+            while index > 0 {
+                value += step * (index % base) as f32;
+                index /= base;
+                step /= base as f32;
+            }
+            value
+        };
+        let mut points = Vec::with_capacity(count);
+        // Walk the surface as one long strip of area, dropping a point each
+        // time another share of it has gone by.
+        let share = total / count.max(1) as f32;
+        let mut covered = 0.0;
+        let mut next = share * 0.5;
+        for triangle in &self.triangles {
+            covered += area(triangle);
+            while next < covered {
+                let number = points.len() as u32 + 1;
+                let (mut u, mut v) = (halton(number, 2), halton(number, 3));
+                if u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                let point =
+                    triangle[0] + (triangle[1] - triangle[0]) * u + (triangle[2] - triangle[0]) * v;
+                points.push(matrix.transform_point3(point));
+                next += share;
+            }
+        }
+        points
+    }
+
+    /// Where along the way from `from` to `to` the object is first met, as
+    /// a fraction of the way.
+    fn first_crossing(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        // Work in the object's own space, where its shape does not change.
+        let inverse = self.matrix().inverse();
+        let (from, to) = (inverse.transform_point3(from), inverse.transform_point3(to));
+        if !crosses_box(from, to, &self.local_bounds) {
+            return None;
+        }
+        self.triangles
+            .iter()
+            .filter_map(|triangle| crossing(from, to, triangle))
+            .min_by(f32::total_cmp)
+    }
+
+    /// Whether a point is inside the object. Only closed shapes have an
+    /// inside; a floor does not.
+    fn contains(&self, point: Vec3) -> bool {
+        let local = self.matrix().inverse().transform_point3(point);
+        let bounds = &self.local_bounds;
+        if local.cmplt(bounds.min).any() || local.cmpgt(bounds.max).any() {
+            return false;
+        }
+        // A point is inside a closed surface if a line from it to far away
+        // crosses the surface an odd number of times. The direction is
+        // skewed so that it does not run along edges of boxes.
+        let far = local + Vec3::new(0.3713, 0.8327, 0.4119) * (bounds.radius() * 4.0 + 1.0);
+        let crossings = self
+            .triangles
+            .iter()
+            .filter(|triangle| crossing(local, far, triangle).is_some())
+            .count();
+        crossings % 2 == 1
+    }
+}
+
+impl Stage {
+    /// Build a set. Model files are looked for relative to `folder`.
+    pub fn build(set: &Set, folder: &Path) -> Result<Self, String> {
+        let mut stage = Self {
+            scene: Scene::default(),
+            objects: Vec::new(),
+            lights: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let defaults = Environment::default();
+        stage.scene.environment = Environment {
+            sky: set.surroundings.sky.unwrap_or(defaults.sky),
+            ground: set.surroundings.ground.unwrap_or(defaults.ground),
+            background: set.surroundings.background.unwrap_or(defaults.background),
+        };
+        for object in &set.objects {
+            stage.add_object(object, folder)?;
+        }
+        for light in &set.lights {
+            stage.add_light(light);
+        }
+        if set.lights.is_empty() {
+            stage.scene.add_default_light_if_unlit();
+            stage
+                .warnings
+                .push("the set has no lights; a default key light was added".into());
+        }
+        Ok(stage)
+    }
+
+    fn add_object(&mut self, object: &Object, folder: &Path) -> Result<(), String> {
+        let position = Vec3::from(object.position);
+        let rotation_deg = Vec3::from(object.rotation_deg);
+        let scale = match object.kind {
+            ObjectType::Model => object.scale.unwrap_or(1.0),
+            _ => 1.0,
+        };
+        let node = self.scene.add_node(Node {
+            name: Some(object.id.clone()),
+            transform: Transform {
+                translation: position,
+                rotation: rotation(rotation_deg),
+                scale: Vec3::splat(scale),
+            },
+            ..Node::default()
+        });
+
+        let size = object.size.as_deref().unwrap_or(&[]);
+        let mut figure_height = None;
+        let mesh = match object.kind {
+            ObjectType::Box => {
+                let [width, height, depth] = [size[0], size[1], size[2]];
+                shifted(shapes::cuboid(width, height, depth), Vec3::Y * height * 0.5)
+            }
+            ObjectType::Sphere => {
+                let radius = object.radius.unwrap_or(0.5);
+                shifted(shapes::sphere(radius, 32), Vec3::Y * radius)
+            }
+            ObjectType::Floor => shapes::plane(size[0], size[1]),
+            ObjectType::Wall => {
+                let height = object.height.unwrap_or(2.5);
+                shifted(
+                    shapes::cuboid(
+                        object.length.unwrap_or(1.0),
+                        height,
+                        object.thickness.unwrap_or(0.1),
+                    ),
+                    Vec3::Y * height * 0.5,
+                )
+            }
+            ObjectType::Figure => {
+                let height = object.height.unwrap_or(figure::DEFAULT_HEIGHT);
+                figure_height = Some(height);
+                figure::mesh(height)
+            }
+            ObjectType::Model => {
+                let triangles = self.add_model(object, node, folder)?;
+                self.push_object(object, node, None, scale, triangles);
+                return Ok(());
+            }
+        };
+
+        let default_color = match object.kind {
+            ObjectType::Figure => [0.42, 0.42, 0.45],
+            ObjectType::Floor => [0.35, 0.35, 0.35],
+            _ => [0.6, 0.6, 0.6],
+        };
+        let [r, g, b] = object.color.unwrap_or(default_color);
+        let material = self.scene.add_material(Material {
+            name: Some(object.id.clone()),
+            base_color: [r, g, b, 1.0],
+            roughness: object.roughness.unwrap_or(0.7).clamp(0.0, 1.0),
+            emissive: object.glow.unwrap_or([0.0; 3]),
+            ..Material::default()
+        });
+        let mesh = mesh.with_material(material);
+        let mut triangles = Vec::new();
+        triangles_of(&mesh, Mat4::IDENTITY, &mut triangles);
+        let child = self.scene.add_mesh(mesh, Transform::IDENTITY);
+        self.scene.nodes[child].parent = Some(node);
+        self.push_object(object, node, figure_height, scale, triangles);
+        Ok(())
+    }
+
+    fn push_object(
+        &mut self,
+        object: &Object,
+        node: usize,
+        figure_height: Option<f32>,
+        scale: f32,
+        triangles: Vec<[Vec3; 3]>,
+    ) {
+        let position = Vec3::from(object.position);
+        let rotation_deg = Vec3::from(object.rotation_deg);
+        self.objects.push(StageObject {
+            id: object.id.clone(),
+            node,
+            figure_height,
+            rest_position: position,
+            rest_rotation_deg: rotation_deg,
+            scale,
+            position,
+            rotation_deg,
+            local_bounds: bounds_of(&triangles),
+            triangles,
+        });
+    }
+
+    /// Bring a glTF file into the scene under `root`, and return its
+    /// surface relative to `root`.
+    fn add_model(
+        &mut self,
+        object: &Object,
+        root: usize,
+        folder: &Path,
+    ) -> Result<Vec<[Vec3; 3]>, String> {
+        let file = object.file.as_deref().unwrap_or_default();
+        let path = folder.join(file);
+        let imported = gltf_import::load(&path)
+            .map_err(|error| format!("object \"{}\": {error}", object.id))?;
+        for warning in imported.warnings {
+            self.warnings.push(format!("{file}: {warning}"));
+        }
+        let model = imported.scene;
+
+        let mut triangles = Vec::new();
+        for (node, matrix) in model.nodes.iter().zip(model.world_matrices()) {
+            if let Some(mesh) = node.mesh {
+                triangles_of(&model.meshes[mesh], matrix, &mut triangles);
+            }
+        }
+
+        let scene = &mut self.scene;
+        let (nodes, meshes, materials, textures, images) = (
+            scene.nodes.len(),
+            scene.meshes.len(),
+            scene.materials.len(),
+            scene.textures.len(),
+            scene.images.len(),
+        );
+        scene.images.extend(model.images);
+        scene
+            .textures
+            .extend(model.textures.into_iter().map(|mut texture| {
+                texture.image += images;
+                texture
+            }));
+        scene
+            .materials
+            .extend(model.materials.into_iter().map(|mut material| {
+                for texture in [
+                    &mut material.base_color_texture,
+                    &mut material.metallic_roughness_texture,
+                    &mut material.normal_texture,
+                    &mut material.occlusion_texture,
+                    &mut material.emissive_texture,
+                ] {
+                    *texture = texture.map(|index| index + textures);
+                }
+                material
+            }));
+        scene
+            .meshes
+            .extend(model.meshes.into_iter().map(|mut mesh| {
+                for primitive in &mut mesh.primitives {
+                    primitive.material = primitive.material.map(|index| index + materials);
+                }
+                mesh
+            }));
+        // The model's own cameras and lights are left behind: the set and
+        // its shots supply those.
+        scene.nodes.extend(model.nodes.into_iter().map(|node| Node {
+            parent: Some(node.parent.map_or(root, |parent| parent + nodes)),
+            mesh: node.mesh.map(|mesh| mesh + meshes),
+            camera: None,
+            light: None,
+            ..node
+        }));
+        Ok(triangles)
+    }
+
+    fn add_light(&mut self, spec: &LightSpec) {
+        let position = Vec3::from(spec.position);
+        let direction = (Vec3::from(spec.aim) - position).normalize_or(Vec3::NEG_Y);
+        let color = match (spec.color, spec.kelvin) {
+            (Some(color), _) => color,
+            (None, Some(kelvin)) => color::rec709_from_kelvin(f64::from(kelvin)),
+            (None, None) => [1.0; 3],
+        };
+        let half_cone = (spec.cone_deg.unwrap_or(45.0) * 0.5).to_radians();
+        // A spot fades out over the outer fifth of its cone.
+        let inner_cone = half_cone * 0.8;
+        let (kind, intensity, cone) = match spec.kind {
+            LightType::Sun => (LightKind::Directional, spec.lux.unwrap_or(0.0), None),
+            LightType::Point => {
+                let candela = spec
+                    .candela
+                    .or(spec
+                        .lumens
+                        .map(|lumens| lumens / (4.0 * std::f32::consts::PI)))
+                    .unwrap_or(0.0);
+                (LightKind::Point { range: None }, candela, None)
+            }
+            LightType::Spot => {
+                // Lumens are taken to be spread evenly over the cone.
+                let solid_angle = 2.0 * std::f32::consts::PI * (1.0 - half_cone.cos());
+                let candela = spec
+                    .candela
+                    .or(spec.lumens.map(|lumens| lumens / solid_angle))
+                    .unwrap_or(0.0);
+                (
+                    LightKind::Spot {
+                        range: None,
+                        inner_cone,
+                        outer_cone: half_cone,
+                    },
+                    candela,
+                    Some((inner_cone.cos(), half_cone.cos())),
+                )
+            }
+        };
+        let node = self.scene.add_light(
+            Light {
+                name: Some(spec.id.clone()),
+                color,
+                intensity,
+                kind,
+            },
+            Transform::looking_at(position, position + direction, Vec3::Y),
+        );
+        self.scene.nodes[node].name = Some(spec.id.clone());
+        self.lights.push(StageLight {
+            id: spec.id.clone(),
+            kind: spec.kind,
+            position,
+            direction,
+            intensity,
+            color,
+            cone,
+        });
+    }
+
+    /// Put every object where the shot has it at a frame of the shot.
+    pub fn pose(&mut self, shot: &Shot, frame: f64) {
+        for object in &mut self.objects {
+            object.position = object.rest_position;
+            object.rotation_deg = object.rest_rotation_deg;
+            for action in shot
+                .action
+                .iter()
+                .filter(|action| action.object == object.id)
+            {
+                if let Some(position) = &action.position {
+                    object.position = Vec3::from(position.at(frame));
+                }
+                if let Some(rotation_deg) = &action.rotation_deg {
+                    object.rotation_deg = Vec3::from(rotation_deg.at(frame));
+                }
+            }
+            let transform = &mut self.scene.nodes[object.node].transform;
+            transform.translation = object.position;
+            transform.rotation = rotation(object.rotation_deg);
+        }
+    }
+
+    /// The index of an object by name.
+    pub fn find(&self, id: &str) -> Option<usize> {
+        self.objects.iter().position(|object| object.id == id)
+    }
+
+    /// The first object met on the way from `from` to `to`, leaving out
+    /// those in `ignore`, and how far along the way it is as a fraction.
+    pub fn first_between(&self, from: Vec3, to: Vec3, ignore: &[usize]) -> Option<(usize, f32)> {
+        self.objects
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !ignore.contains(index))
+            .filter_map(|(index, object)| Some((index, object.first_crossing(from, to)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// The object a point is inside, if any, leaving out those in `ignore`.
+    pub fn containing(&self, point: Vec3, ignore: &[usize]) -> Option<usize> {
+        self.objects
+            .iter()
+            .enumerate()
+            .position(|(index, object)| !ignore.contains(&index) && object.contains(point))
+    }
+}
+
+/// Whether a shot moves anything on the set.
+pub fn moves_objects(shot: &Shot) -> bool {
+    shot.action.iter().any(|action| {
+        action.position.as_ref().is_some_and(|value| value.moves())
+            || action
+                .rotation_deg
+                .as_ref()
+                .is_some_and(|value| value.moves())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::Project;
+
+    fn stage(objects: &str, lights: &str) -> Stage {
+        let text = format!(
+            r#"{{"corrode": 1, "name": "t", "sets": {{"s": {{"objects": {objects}, "lights": {lights}}}}}}}"#
+        );
+        let project = Project::from_json(&text).unwrap();
+        Stage::build(&project.sets["s"], Path::new(".")).unwrap()
+    }
+
+    #[test]
+    fn objects_rest_on_their_position() {
+        let stage = stage(
+            r#"[{"id": "crate", "type": "box", "size": [1, 2, 3], "position": [5, 0.5, -1]},
+                {"id": "ball", "type": "sphere", "radius": 0.25},
+                {"id": "MARA", "type": "figure", "height": 1.6, "position": [0, 0, 2]}]"#,
+            "[]",
+        );
+        let bounds = stage.objects[0].bounds();
+        assert!((bounds.min - Vec3::new(4.5, 0.5, -2.5)).length() < 1e-5);
+        assert!((bounds.max - Vec3::new(5.5, 2.5, 0.5)).length() < 1e-5);
+        let ball = stage.objects[1].bounds();
+        assert!(ball.min.y.abs() < 1e-5 && (ball.max.y - 0.5).abs() < 1e-5);
+        let figure = stage.objects[2].bounds();
+        assert!((figure.max.y - 1.6).abs() < 1e-4);
+        assert_eq!(stage.objects[2].figure_height, Some(1.6));
+        // No lights were given, so one was added and said so.
+        assert_eq!(stage.warnings.len(), 1);
+    }
+
+    #[test]
+    fn turning_about_y_turns_facing_towards_x() {
+        let stage = stage(
+            r#"[{"id": "A", "type": "figure"},
+                {"id": "B", "type": "figure", "rotation_deg": [0, 90, 0]}]"#,
+            "[]",
+        );
+        assert!((stage.objects[0].facing() - Vec3::Z).length() < 1e-5);
+        assert!((stage.objects[1].facing() - Vec3::X).length() < 1e-5);
+    }
+
+    #[test]
+    fn finds_what_is_in_the_way() {
+        let stage = stage(
+            r#"[{"id": "floor", "type": "floor", "size": [20, 20]},
+                {"id": "wall", "type": "wall", "length": 4, "height": 3, "position": [0, 0, 5]},
+                {"id": "post", "type": "box", "size": [0.2, 3, 0.2], "position": [0, 0, 2]}]"#,
+            "[]",
+        );
+        let eye = Vec3::new(0.0, 1.5, 0.0);
+        // Straight ahead: the post comes first, 1.9 m along a 10 m line.
+        let (index, along) = stage
+            .first_between(eye, Vec3::new(0.0, 1.5, 10.0), &[])
+            .unwrap();
+        assert_eq!(stage.objects[index].id, "post");
+        assert!((along - 0.19).abs() < 1e-4, "{along}");
+        // Leaving the post out, the wall, whose near face is at 4.95 m.
+        let (index, along) = stage
+            .first_between(eye, Vec3::new(0.0, 1.5, 10.0), &[2])
+            .unwrap();
+        assert_eq!(stage.objects[index].id, "wall");
+        assert!((along - 0.495).abs() < 1e-4);
+        // Past the end of the wall there is nothing.
+        assert!(
+            stage
+                .first_between(eye, Vec3::new(8.0, 1.5, 10.0), &[])
+                .is_none()
+        );
+        // Downwards, the floor.
+        let (index, _) = stage
+            .first_between(eye, Vec3::new(1.0, -1.0, 0.0), &[])
+            .unwrap();
+        assert_eq!(stage.objects[index].id, "floor");
+    }
+
+    #[test]
+    fn knows_inside_from_outside() {
+        let stage = stage(
+            r#"[{"id": "floor", "type": "floor", "size": [20, 20]},
+                {"id": "wall", "type": "wall", "length": 4, "height": 3, "thickness": 0.5, "position": [0, 0, 5], "rotation_deg": [0, 30, 0]}]"#,
+            "[]",
+        );
+        let inside = stage.containing(Vec3::new(0.0, 1.0, 5.0), &[]);
+        assert_eq!(
+            inside.map(|index| stage.objects[index].id.as_str()),
+            Some("wall")
+        );
+        assert_eq!(stage.containing(Vec3::new(0.0, 1.0, 5.0), &[1]), None);
+        assert_eq!(stage.containing(Vec3::new(0.0, 1.0, 4.0), &[]), None);
+        assert_eq!(stage.containing(Vec3::new(0.0, 3.5, 5.0), &[]), None);
+        // A floor has no inside, even just under it.
+        assert_eq!(stage.containing(Vec3::new(3.0, -0.01, 0.0), &[]), None);
+    }
+
+    #[test]
+    fn lights_take_lumens_and_kelvin() {
+        let stage = stage(
+            "[]",
+            r#"[{"id": "bulb", "type": "point", "position": [0, 2, 0], "lumens": 800, "kelvin": 2700},
+                {"id": "sun", "type": "sun", "position": [0, 10, 0], "aim": [0, 0, 0], "lux": 100000},
+                {"id": "spot", "type": "spot", "position": [0, 3, 0], "aim": [0, 0, 0], "lumens": 1000, "cone_deg": 60}]"#,
+        );
+        // 800 lumens spread over the whole sphere.
+        assert!((stage.lights[0].intensity - 63.66).abs() < 0.01);
+        assert!(stage.lights[0].color[0] > stage.lights[0].color[2] * 3.0);
+        assert!((stage.lights[1].direction - Vec3::NEG_Y).length() < 1e-6);
+        // 1000 lumens over a 60 degree cone: 2 pi (1 - cos 30) steradians.
+        assert!(
+            (stage.lights[2].intensity - 1187.9).abs() < 0.5,
+            "{}",
+            stage.lights[2].intensity
+        );
+        assert_eq!(stage.scene.lights.len(), 3);
+        assert!(stage.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_shot_can_move_objects() {
+        let text = r#"{"corrode": 1, "name": "t",
+            "sets": {"s": {"objects": [{"id": "MARA", "type": "figure"}]}},
+            "sequences": [{"name": "a", "scenes": [{"name": "1", "set": "s", "shots": [
+                {"id": "1A", "subject": "MARA", "size": "full",
+                 "action": [{"object": "MARA", "position": {"keys": [
+                    {"frame": 0, "value": [0, 0, 0]}, {"frame": 48, "value": [4, 0, 0]}]}}]}]}]}]}"#;
+        let project = Project::from_json(text).unwrap();
+        let shot = project.shot("1A").unwrap().shot;
+        let mut stage = Stage::build(&project.sets["s"], Path::new(".")).unwrap();
+        assert!(moves_objects(shot));
+        stage.pose(shot, 12.0);
+        assert_eq!(stage.objects[0].position, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(
+            stage.scene.nodes[stage.objects[0].node]
+                .transform
+                .translation
+                .x,
+            1.0
+        );
+    }
+}
