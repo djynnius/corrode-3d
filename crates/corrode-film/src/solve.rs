@@ -519,7 +519,13 @@ impl ShotCamera {
         };
 
         camera.check(shot, stage, &camera.at(project, shot, stage, 0.0), "");
-        if shot.camera_move.is_some() {
+        // A following camera ends wherever its subject does, which the
+        // set as it stands at the start cannot be held against.
+        if shot
+            .camera_move
+            .as_ref()
+            .is_some_and(|a_move| a_move.kind != MoveType::Follow)
+        {
             let last = f64::from(project.shot_frames(shot).saturating_sub(1));
             let end = camera.at(project, shot, stage, last);
             camera.check(shot, stage, &end, " by the end of the move");
@@ -564,9 +570,42 @@ impl ShotCamera {
                     target,
                 },
                 _,
-            ) => moved(project, shot, *position, *rotation, *target, frame),
+            ) => {
+                let (mut position, rotation) =
+                    moved(project, shot, *position, *rotation, *target, frame);
+                // Following: go where the subject has gone since the move
+                // began.
+                if let (Some(a_move), Some(index)) = (&shot.camera_move, self.subject)
+                    && a_move.kind == MoveType::Follow
+                {
+                    let rate = project.frame_rate().as_f64();
+                    let from = a_move.start_s * rate;
+                    let until = a_move
+                        .duration_s
+                        .map_or(f64::MAX, |duration| from + duration * rate);
+                    let now = frame.clamp(from, until.max(from));
+                    position +=
+                        stage.place_of(index, shot, now) - stage.place_of(index, shot, from);
+                }
+                (position, rotation)
+            }
             (Rig::Placed, None) => (Vec3::ZERO, Quat::IDENTITY),
         }
+    }
+
+    /// How far through its move the shot is at a frame, from 0 to 1.
+    fn progress(project: &Project, shot: &Shot, frame: f64) -> f64 {
+        let Some(camera_move) = &shot.camera_move else {
+            return 0.0;
+        };
+        let rate = project.frame_rate().as_f64();
+        let length = f64::from(project.shot_frames(shot)) / rate;
+        let duration = camera_move
+            .duration_s
+            .unwrap_or((length - camera_move.start_s).max(1.0 / rate));
+        camera_move
+            .ease
+            .apply((frame / rate - camera_move.start_s) / duration)
     }
 
     /// Note anything that makes the camera position unusable.
@@ -615,6 +654,22 @@ impl ShotCamera {
             // Focus is measured along the way the lens points.
             (_, Some(point)) => Some(f64::from((point - position).dot(forward))),
             _ => None,
+        };
+        // A rack focus pulls from there to something else.
+        let racked = shot
+            .camera_move
+            .as_ref()
+            .filter(|a_move| a_move.kind == MoveType::RackFocus)
+            .and_then(|a_move| stage.find(a_move.to.as_deref()?))
+            .map(|index| {
+                let point = Subject::of(stage, index).focus_point();
+                f64::from((point - position).dot(forward))
+            });
+        let focus_m = match (focus_m, racked) {
+            (Some(from), Some(to)) => {
+                Some(from + (to - from) * Self::progress(project, shot, frame))
+            }
+            (focus_m, _) => focus_m,
         }
         .filter(|distance| *distance > self.focal_length_mm / 1000.0 * 1.05);
         CameraState {
@@ -674,6 +729,24 @@ fn moved(
         MoveType::PanRight => (position, Quat::from_rotation_y(-angle) * rotation),
         MoveType::TiltUp => (position, rotation * Quat::from_rotation_x(angle)),
         MoveType::TiltDown => (position, rotation * Quat::from_rotation_x(-angle)),
+        MoveType::CraneUp | MoveType::CraneDown => {
+            let sign = if camera_move.kind == MoveType::CraneUp {
+                1.0
+            } else {
+                -1.0
+            };
+            let risen = position + Vec3::Y * sign * distance;
+            // Tilt by as much as the way to the subject has tipped.
+            let pitch = |from: Vec3| {
+                let way = target - from;
+                way.y.atan2(Vec3::new(way.x, 0.0, way.z).length())
+            };
+            let tilt = pitch(risen) - pitch(position);
+            (risen, rotation * Quat::from_rotation_x(tilt))
+        }
+        // These leave the camera's own move to others: one goes with the
+        // subject, the other only shifts focus.
+        MoveType::Follow | MoveType::RackFocus => (position, rotation),
         MoveType::ArcLeft | MoveType::ArcRight => {
             // Moving to the camera's left takes it clockwise seen from above.
             let sign = if camera_move.kind == MoveType::ArcLeft {
@@ -939,6 +1012,187 @@ mod tests {
         let subject = Subject::of(&lying.stage, lying.stage.find("ANA").unwrap());
         assert!(!subject.is_figure && subject.height < 0.3);
         assert!(subject.focus_point().y < 0.2 && subject.focus_point().z < -0.6);
+    }
+
+    #[test]
+    fn a_crane_rises_and_keeps_the_subject_where_it_was() {
+        let solved = solve(
+            r#"{"id": "1", "subject": "MARA", "side": "profile-left", "size": "full", "seconds": 4,
+                "move": {"type": "crane-up", "distance_m": 2}}"#,
+        );
+        assert!(
+            solved.camera.problems.is_empty(),
+            "{:?}",
+            solved.camera.problems
+        );
+        let (start, end) = (solved.state(0.0), solved.state(95.0));
+        assert!(close(end.position.y - start.position.y, 2.0, 0.01));
+        assert!(close(end.position.x, start.position.x, 1e-4));
+        // It looks down by as much as keeps her framed: the middle of
+        // the picture is still on her.
+        assert!(end.forward().y < start.forward().y - 0.2);
+        let middle = |state: &CameraState| {
+            let reach = (0.0 - state.position.x) / state.forward().x;
+            state.position + state.forward() * reach
+        };
+        assert!(middle(&start).distance(middle(&end)) < 0.02);
+        // Half way up it is half way round.
+        let half = solved.state(47.5);
+        assert!(close(half.position.y - start.position.y, 1.0, 0.02));
+        // Down is the same the other way, and stops at the floor's rules.
+        let down = solve(
+            r#"{"id": "1", "subject": "MARA", "side": "profile-left", "size": "full",
+                "move": {"type": "crane-down", "distance_m": 0.5}}"#,
+        );
+        assert!(down.state(47.0).position.y < down.state(0.0).position.y - 0.49);
+        // On a dolly a crane move is a problem; on a crane it is not.
+        let on = |rig: &str| {
+            solve(&format!(
+                r#"{{"id": "1", "subject": "MARA", "side": "profile-left", "size": "full",
+                    "seconds": 4, "move": {{"type": "crane-up", "distance_m": 2}},
+                    "rig": {{"type": "{rig}"}}}}"#
+            ))
+            .camera
+            .problems
+        };
+        assert!(
+            on("dolly").join("\n").contains("use a crane"),
+            "{:?}",
+            on("dolly")
+        );
+        assert!(on("crane").is_empty(), "{:?}", on("crane"));
+    }
+
+    #[test]
+    fn a_following_camera_goes_where_its_subject_goes() {
+        let walk = r#""action": [{"object": "MARA",
+            "path": {"points": [[0, 0, 0], [-6, 0, 0]], "speed": 1.5, "start_s": 1}}]"#;
+        let mut solved = solve(&format!(
+            r#"{{"id": "1", "subject": "MARA", "side": "front", "size": "full", "seconds": 6,
+                "move": {{"type": "follow"}}, {walk}}}"#
+        ));
+        assert!(
+            solved.camera.problems.is_empty(),
+            "{:?}",
+            solved.camera.problems
+        );
+        let entry = solved.project.shots()[0];
+        let start = solved.state(0.0);
+        let mut apart = Vec::new();
+        for frame in [0.0, 24.0, 60.0, 100.0, 143.0] {
+            solved.stage.pose(entry.shot, frame);
+            let state = solved.state(frame);
+            let mara = solved.stage.objects[solved.stage.find("MARA").unwrap()].position;
+            // The camera has gone exactly as far as she has, and looks
+            // the same way.
+            assert!(
+                (state.position - start.position - mara).length() < 1e-4,
+                "{frame}"
+            );
+            assert_eq!(state.rotation, start.rotation);
+            apart.push(state.position.distance(mara));
+        }
+        assert!(
+            apart
+                .iter()
+                .all(|distance| close(*distance, apart[0], 1e-4))
+        );
+        assert!(solved.state(143.0).position.x < -5.9);
+        // Following only for a while leaves the camera where it was when
+        // it stopped.
+        let mut part = solve(&format!(
+            r#"{{"id": "1", "subject": "MARA", "side": "front", "size": "full", "seconds": 6,
+                "move": {{"type": "follow", "start_s": 1, "duration_s": 2}}, {walk}}}"#
+        ));
+        let entry = part.project.shots()[0];
+        part.stage.pose(entry.shot, 143.0);
+        let moved = part.state(143.0).position.x - part.state(0.0).position.x;
+        // Two seconds from setting off: 0.375 m getting up to speed, then
+        // 1.5 s at 1.5 m/s.
+        assert!(close(moved, -2.625, 1e-3), "{moved}");
+        // The rig is held to the speed she sets.
+        let slow = solve(&format!(
+            r#"{{"id": "1", "subject": "MARA", "side": "front", "size": "full", "seconds": 6,
+                "move": {{"type": "follow"}}, "rig": {{"type": "dolly", "max_speed": 1}}, {walk}}}"#
+        ));
+        let problems = slow.camera.problems.join("\n");
+        assert!(problems.contains("a dolly manages 1 m/s"), "{problems}");
+        assert!(problems.contains("the track is straight") || !problems.contains("bends"));
+    }
+
+    #[test]
+    fn a_rack_focus_pulls_from_one_person_to_another() {
+        let solved = solve(
+            r#"{"id": "1", "subject": "MARA", "side": "three-quarter-left", "size": "medium",
+                "seconds": 2, "t_stop": 2,
+                "move": {"type": "rack-focus", "to": "JOE", "start_s": 0.5, "duration_s": 1}}"#,
+        );
+        assert!(
+            solved.camera.problems.is_empty(),
+            "{:?}",
+            solved.camera.problems
+        );
+        let entry = solved.project.shots()[0];
+        assert!(solved.camera.moves(entry.shot));
+        let start = solved.state(0.0);
+        let along = |id: &str| {
+            let subject = Subject::of(&solved.stage, solved.stage.find(id).unwrap());
+            f64::from((subject.focus_point() - start.position).dot(start.forward()))
+        };
+        let (near, far) = (along("MARA"), along("JOE"));
+        assert!((near - far).abs() > 0.3, "{near} {far}");
+        // Held on her, pulled across over the second, held on him; the
+        // camera does not move.
+        assert!((start.focus_m.unwrap() - near).abs() < 1e-6);
+        assert!((solved.state(12.0).focus_m.unwrap() - near).abs() < 1e-6);
+        assert!((solved.state(24.0).focus_m.unwrap() - (near + far) * 0.5).abs() < 1e-6);
+        assert!((solved.state(36.0).focus_m.unwrap() - far).abs() < 1e-6);
+        assert!((solved.state(47.0).focus_m.unwrap() - far).abs() < 1e-6);
+        assert_eq!(solved.state(47.0).position, start.position);
+        assert_eq!(solved.state(47.0).rotation, start.rotation);
+    }
+
+    #[test]
+    fn moves_that_are_wrongly_described_are_refused() {
+        for (a_move, expected) in [
+            (r#"{"type": "rack-focus"}"#, "a rack focus needs \"to\""),
+            (
+                r#"{"type": "rack-focus", "to": "BOB"}"#,
+                "move.to: there is no object \"BOB\"",
+            ),
+            (
+                r#"{"type": "rack-focus", "to": "JOE", "distance_m": 1}"#,
+                "does not use \"distance_m\"",
+            ),
+            (
+                r#"{"type": "follow", "distance_m": 2}"#,
+                "does not use \"distance_m\"",
+            ),
+            (
+                r#"{"type": "push-in", "distance_m": 1, "to": "JOE"}"#,
+                "only a rack focus uses \"to\"",
+            ),
+            (
+                r#"{"type": "crane-up"}"#,
+                "needs \"distance_m\", greater than 0",
+            ),
+            (
+                r#"{"type": "crane-up", "angle_deg": 10, "distance_m": 1}"#,
+                "does not use \"angle_deg\"",
+            ),
+        ] {
+            let text = serde_json::to_string(&project(
+                "",
+                r#"{"id": "1", "subject": "MARA", "size": "medium"}"#,
+            ))
+            .unwrap()
+            .replace("\"move\":null", &format!("\"move\":{a_move}"));
+            let problems = Project::from_json(&text).unwrap_err().join("\n");
+            assert!(
+                problems.contains(expected),
+                "wanted {expected:?} in {problems}"
+            );
+        }
     }
 
     #[test]

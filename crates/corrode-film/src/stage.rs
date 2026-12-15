@@ -848,6 +848,26 @@ impl Stage {
         }
     }
 
+    /// Where a shot has an object at a frame, without moving anything on
+    /// the stage.
+    pub fn place_of(&self, index: usize, shot: &Shot, frame: f64) -> Vec3 {
+        let object = &self.objects[index];
+        let mut place = object.rest_position;
+        for action in shot
+            .action
+            .iter()
+            .filter(|action| action.object == object.id)
+        {
+            if let Some(position) = &action.position {
+                place = Vec3::from(position.at(frame));
+            }
+            if let Some(path) = &action.path {
+                place = Vec3::from(path.at(frame / self.frames_per_second).position);
+            }
+        }
+        place
+    }
+
     /// The index of an object by name.
     pub fn find(&self, id: &str) -> Option<usize> {
         self.objects.iter().position(|object| object.id == id)

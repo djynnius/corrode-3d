@@ -630,9 +630,24 @@ pub enum MoveType {
     /// Circle the subject by `angle_deg`, keeping it framed.
     ArcLeft,
     ArcRight,
+    /// Rise or sink by `distance_m` on an arm, tilting to keep the
+    /// subject where it was in the picture.
+    CraneUp,
+    CraneDown,
+    /// Travel with the subject as it moves, keeping the same distance
+    /// and side. Takes no amount.
+    Follow,
+    /// Leave the camera where it is and shift focus to the object named
+    /// by `to`. Takes no amount.
+    RackFocus,
 }
 
 impl MoveType {
+    /// Whether the move has no amount to give.
+    pub fn is_unmeasured(self) -> bool {
+        matches!(self, Self::Follow | Self::RackFocus)
+    }
+
     /// Whether the move is measured as an angle rather than a distance.
     pub fn turns(self) -> bool {
         matches!(
@@ -657,6 +672,9 @@ pub struct Move {
     pub distance_m: Option<f32>,
     #[serde(default)]
     pub angle_deg: Option<f32>,
+    /// For a rack focus: the object to bring into focus.
+    #[serde(default)]
+    pub to: Option<String>,
     /// Seconds into the shot at which the move begins.
     #[serde(default)]
     pub start_s: f64,
@@ -1418,10 +1436,33 @@ impl Shot {
             // A stub may name its move before anyone has said how far it
             // goes, as shot lists do.
             let unsaid = value.is_none() && self.is_stub();
-            if !unsaid && !value.is_some_and(|value| value > 0.0 && value.is_finite()) {
+            let unmeasured = camera_move.kind.is_unmeasured();
+            if unmeasured && value.is_some() {
+                problems.push(format!("move: this kind of move does not use \"{wanted}\""));
+            }
+            if !unmeasured
+                && !unsaid
+                && !value.is_some_and(|value| value > 0.0 && value.is_finite())
+            {
                 problems.push(format!(
                     "move: this kind of move needs \"{wanted}\", greater than 0"
                 ));
+            }
+            match (camera_move.kind, &camera_move.to) {
+                (MoveType::RackFocus, None) if !self.is_stub() => problems
+                    .push("move: a rack focus needs \"to\", the object to bring into focus".into()),
+                (MoveType::RackFocus, Some(_)) => known(&mut problems, "move.to", &camera_move.to),
+                (_, Some(_)) => {
+                    problems.push("move: only a rack focus uses \"to\"".into());
+                }
+                _ => {}
+            }
+            if camera_move.kind == MoveType::Follow && self.camera.is_some() {
+                problems.push(
+                    "move: a camera placed by hand does not follow; give \"camera.position\" \
+                     keys instead, or describe the shot by its subject"
+                        .into(),
+                );
             }
             if other.is_some() {
                 problems.push(format!(
