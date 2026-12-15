@@ -5,6 +5,13 @@ const TONE_NONE: u32 = 0u;
 const TONE_NEUTRAL: u32 = 1u;
 const TONE_ACES: u32 = 2u;
 
+const ENCODING_DISPLAY: u32 = 0u;
+const ENCODING_ACESCCT: u32 = 1u;
+const ENCODING_LOGC3: u32 = 2u;
+const ENCODING_LOGC4: u32 = 3u;
+const ENCODING_SLOG3: u32 = 4u;
+const ENCODING_LOG3G10: u32 = 5u;
+
 const TRANSFER_SRGB: u32 = 0u;
 const TRANSFER_GAMMA_2_4: u32 = 1u;
 
@@ -25,10 +32,22 @@ struct Output {
     // The end of the ACES output transform folded into one matrix: back to
     // AP1, desaturate, then to the display's primaries and white point.
     display_from_dimmed_xyz: mat3x3<f32>,
+    // The recording camera's primaries from ACEScg, for a log encoding.
+    camera_from_working: mat3x3<f32>,
+    // The input a show LUT's first entry stands for.
+    lut_min: vec3<f32>,
+    // How the picture is written: for the display, or as a camera's log.
+    encoding: u32,
+    // One over the span of the LUT's input range.
+    lut_scale: vec3<f32>,
+    // Entries along a side of the show LUT; 0 when there is none.
+    lut_size: f32,
 }
 
 @group(0) @binding(0) var<uniform> output: Output;
 @group(0) @binding(1) var scene_color: texture_2d<f32>;
+@group(1) @binding(0) var show_lut: texture_3d<f32>;
+@group(1) @binding(1) var show_lut_sampler: sampler;
 
 @vertex
 fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -253,6 +272,50 @@ fn srgb_decode(encoded: vec3<f32>) -> vec3<f32> {
     return select(high, low, encoded <= vec3<f32>(0.04045));
 }
 
+// ---------------------------------------------------------------------------
+// Camera log curves, as each maker publishes them. Scene light in, with
+// 0.18 a grey card; code values out. They match `grade::Encoding::encode`.
+
+fn log_curve(x: f32) -> f32 {
+    if (output.encoding == ENCODING_ACESCCT) {
+        if (x <= 0.0078125) {
+            return 10.5402377416545 * x + 0.0729055341958355;
+        }
+        return (log2(x) + 9.72) / 17.52;
+    }
+    if (output.encoding == ENCODING_LOGC3) {
+        if (x > 0.010591) {
+            return 0.247190 * log10(5.555556 * x + 0.052272) + 0.385537;
+        }
+        return 5.367655 * x + 0.092809;
+    }
+    if (output.encoding == ENCODING_LOGC4) {
+        // a = (2^18 - 16) / 117.45, b = 928 / 1023, c = 95 / 1023, and the
+        // slope s and start t of the straight piece below black.
+        let a = 2231.8263090676884;
+        let b = 0.9071358748778104;
+        let c = 0.09286412512218964;
+        let s = 0.1135972086105891;
+        let t = -0.01805699611991131;
+        if (x >= t) {
+            return (log2(a * x + 64.0) - 6.0) / 14.0 * b + c;
+        }
+        return (x - t) / s;
+    }
+    if (output.encoding == ENCODING_SLOG3) {
+        if (x >= 0.01125) {
+            return (420.0 + log10((x + 0.01) / 0.19) * 261.5) / 1023.0;
+        }
+        return (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0;
+    }
+    // Log3G10.
+    let lifted = x + 0.01;
+    if (lifted < 0.0) {
+        return lifted * 15.1927;
+    }
+    return 0.224282 * log10(155.975327 * lifted + 1.0);
+}
+
 @fragment
 fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let scene = max(
@@ -260,6 +323,35 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         vec3<f32>(0.0),
     );
 
+    var encoded: vec3<f32>;
+    if (output.encoding != ENCODING_DISPLAY) {
+        // Written as the camera would record it: no tone curve.
+        let camera = output.camera_from_working * scene;
+        encoded = vec3<f32>(log_curve(camera.r), log_curve(camera.g), log_curve(camera.b));
+    } else {
+        encoded = for_display(scene);
+    }
+    if (output.lut_size > 0.0) {
+        // Entries sit at the middles of the texture's cells.
+        let unit = clamp(
+            (encoded - output.lut_min) * output.lut_scale,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        let at = (unit * (output.lut_size - 1.0) + 0.5) / output.lut_size;
+        encoded = textureSampleLevel(show_lut, show_lut_sampler, at, 0.0).rgb;
+    }
+    encoded = clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0));
+    // A target with an sRGB format applies that curve itself, so undo it
+    // first to arrive at the encoded value we want.
+    if (output.target_encodes_srgb != 0u) {
+        encoded = srgb_decode(encoded);
+    }
+    return vec4<f32>(encoded, 1.0);
+}
+
+// Scene light to values for the display: tone curve, then its encoding.
+fn for_display(scene: vec3<f32>) -> vec3<f32> {
     var display: vec3<f32>;
     if (output.tone_mapping == TONE_ACES) {
         display = aces_output_transform(scene);
@@ -277,10 +369,5 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     } else {
         encoded = srgb_encode(display);
     }
-    // A target with an sRGB format applies that curve itself, so undo it
-    // first to arrive at the encoded value we want.
-    if (output.target_encodes_srgb != 0u) {
-        encoded = srgb_decode(encoded);
-    }
-    return vec4<f32>(encoded, 1.0);
+    return encoded;
 }

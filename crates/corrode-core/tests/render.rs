@@ -15,6 +15,7 @@ use corrode_core::color::{self, Display};
 use corrode_core::frame::Frame;
 use corrode_core::glam::{DVec3, Quat, Vec3};
 use corrode_core::gpu::{self, Gpu};
+use corrode_core::grade::{Encoding, Lut};
 use corrode_core::render::{Exposure, PICTURE_FORMAT, RenderSettings, Renderer, ToneMapping};
 use corrode_core::scene::{
     Camera, Environment, Image, Light, LightKind, Material, Projection, Scene, Texture, Transform,
@@ -623,6 +624,70 @@ fn physical_exposure_puts_a_metered_grey_card_where_it_should_be() {
         1.5,
         "one stop faster",
     );
+}
+
+#[test]
+fn log_encodings_and_a_show_lut_match_the_calculation() {
+    let Some(gpu) = open_gpu() else { return };
+    // A matte floor sending out 0.18 of white: a grey card.
+    let mut scene = floor_scene(matte(0.18));
+    scene.add_light(sun(PI), straight_down());
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+    let uploaded = renderer.upload(&scene);
+    let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+    let shoot = |renderer: &mut Renderer, encoding| {
+        let settings = RenderSettings {
+            encoding,
+            ..RenderSettings::default()
+        };
+        renderer
+            .render_frame(&uploaded, &view, &settings, 16, 16)
+            .unwrap()
+            .pixel(8, 8)
+    };
+    for encoding in Encoding::ALL {
+        if encoding == Encoding::Display {
+            continue;
+        }
+        let expected = (encoding.encode(0.18) * 255.0) as f32;
+        assert_grey(
+            shoot(&mut renderer, encoding),
+            expected,
+            1.0,
+            encoding.name(),
+        );
+    }
+
+    // A show LUT that turns LogC3 grey to a chosen colour, and swaps red
+    // and blue everywhere, read from a cube file's text.
+    let mut text = String::from("LUT_3D_SIZE 9\n");
+    for b in 0..9 {
+        for g in 0..9 {
+            for r in 0..9 {
+                let [r, g, b] = [r, g, b].map(|step| step as f32 / 8.0);
+                text += &format!("{} {} {}\n", b * 0.5, g, r * 0.25 + 0.5);
+            }
+        }
+    }
+    let lut = Lut::parse(&text).unwrap();
+    renderer.set_lut(Some(&lut));
+    let grey = Encoding::LogC3.encode(0.18) as f32;
+    let expected = lut.apply([grey; 3]);
+    let pixel = shoot(&mut renderer, Encoding::LogC3);
+    for channel in 0..3 {
+        let wanted = expected[channel] * 255.0;
+        assert!(
+            (f32::from(pixel[channel]) - wanted).abs() < 1.5,
+            "channel {channel}: {pixel:?} against {expected:?}"
+        );
+    }
+    assert!(pixel[2] > pixel[1] && pixel[1] > pixel[0], "{pixel:?}");
+    // It applies to pictures for the display too, and can be taken off.
+    let shown = shoot(&mut renderer, Encoding::Display);
+    assert!(shown[2] > shown[0], "{shown:?}");
+    renderer.set_lut(None);
+    let plain = shoot(&mut renderer, Encoding::Display);
+    assert_eq!(plain[0], plain[2], "{plain:?}");
 }
 
 fn srgb_to_linear(value: u8) -> f64 {

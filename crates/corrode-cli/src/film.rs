@@ -8,6 +8,7 @@ use std::time::Instant;
 use corrode_core::color::Display;
 use corrode_core::frame::Frame;
 use corrode_core::gpu::{self, Gpu};
+use corrode_core::grade::Encoding;
 use corrode_core::render::{Exposure, PICTURE_FORMAT, RenderSettings, Renderer, ToneMapping};
 use corrode_film::burnin::{self, BurnIn};
 use corrode_film::project::{Project, Shot, ShotRef};
@@ -160,6 +161,7 @@ pub(crate) fn stills(
     std::fs::create_dir_all(folder)
         .map_err(|error| format!("could not make {}: {error}", folder.display()))?;
     let mut studio = Studio::open()?;
+    let encoding = studio.dress(project, path, None)?;
     let mut stages = Stages::new(project, path);
     let gate = Gate::of(project);
     let (width, height) = picture_size(project, None, Some(height));
@@ -177,7 +179,13 @@ pub(crate) fn stills(
         let uploaded = studio.renderer.upload(&stage.scene);
         let frame = studio
             .renderer
-            .render_frame(&uploaded, &view, &plain_settings(exposure), width, height)
+            .render_frame(
+                &uploaded,
+                &view,
+                &plain_settings(exposure, encoding),
+                width,
+                height,
+            )
             .map_err(|error| error.to_string())?;
         let file = folder.join(crate::sheets::file_name(id));
         std::fs::write(&file, frame.to_png().map_err(|error| error.to_string())?)
@@ -188,16 +196,51 @@ pub(crate) fn stills(
 }
 
 /// Settings for a quick still with everything sharp.
-pub(crate) fn plain_settings(exposure: Exposure) -> RenderSettings {
+pub(crate) fn plain_settings(exposure: Exposure, encoding: Encoding) -> RenderSettings {
     RenderSettings {
         exposure,
+        encoding,
         ..RenderSettings::default()
     }
 }
 
-fn settings(look: &LookArgs, exposure: Exposure, lens_samples: u32) -> RenderSettings {
+impl Studio {
+    /// Take up the show's colour pipeline: the command's encoding and
+    /// LUT, or else the project's. Gives back the encoding to render with.
+    pub(crate) fn dress(
+        &mut self,
+        project: &Project,
+        path: &Path,
+        look: Option<&LookArgs>,
+    ) -> Result<Encoding, String> {
+        let shows = project.look.as_ref();
+        let lut = match look.and_then(|look| look.lut.clone()) {
+            Some(file) => Some(file),
+            None => shows
+                .and_then(|look| look.lut.as_ref())
+                .map(|name| folder_of(path).join(name)),
+        };
+        match lut {
+            Some(file) => self.renderer.set_lut(Some(&crate::read_lut(&file)?)),
+            None => self.renderer.set_lut(None),
+        }
+        Ok(look
+            .and_then(|look| look.encoding)
+            .map(|encoding| encoding.encoding())
+            .or(shows.map(|look| look.encoding()))
+            .unwrap_or_default())
+    }
+}
+
+fn settings(
+    look: &LookArgs,
+    exposure: Exposure,
+    encoding: Encoding,
+    lens_samples: u32,
+) -> RenderSettings {
     RenderSettings {
         exposure,
+        encoding,
         exposure_stops: look.exposure,
         tone_mapping: match look.tone_mapping {
             ToneMappingArg::Aces => ToneMapping::Aces,
@@ -515,13 +558,14 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
         Some(output) => {
             let started = Instant::now();
             let mut studio = Studio::open()?;
+            let encoding = studio.dress(&project, &args.project, Some(&args.look))?;
             let (width, height) = picture_size(&project, args.width, args.height);
             let gate = Gate::of(&project);
             let state = camera.at(&project, entry.shot, stage, f64::from(args.frame));
             let view = state.view(&gate);
             let exposure = query::exposure_settings(&project, entry.shot)
                 .map_or(Exposure::Relative, Exposure::Physical);
-            let settings = settings(&args.look, exposure, args.dof_samples);
+            let settings = settings(&args.look, exposure, encoding, args.dof_samples);
             let traced = if reference::wanted(&args.reference, output)? {
                 // Moments across the time the shutter is open, each with
                 // the set and the camera as they are then.
@@ -803,6 +847,7 @@ pub fn animatic(args: &AnimaticArgs) -> Result<Animatic, String> {
         .map_err(|error| format!("could not make {}: {error}", args.output.display()))?;
 
     let mut studio = Studio::open()?;
+    let encoding = studio.dress(&project, &args.project, Some(&args.look))?;
     let gate = Gate::of(&project);
     let mut stages = Stages::new(&project, &args.project);
     let mut made = Vec::new();
@@ -873,7 +918,7 @@ pub fn animatic(args: &AnimaticArgs) -> Result<Animatic, String> {
         let (stage, camera) = stages.open(entry)?;
         let exposure =
             query::exposure_settings(&project, shot).map_or(Exposure::Relative, Exposure::Physical);
-        let settings = settings(&args.look, exposure, args.dof_samples);
+        let settings = settings(&args.look, exposure, encoding, args.dof_samples);
         let objects_move = stage::moves_objects(shot);
         let still = !objects_move && !camera.moves(shot);
 

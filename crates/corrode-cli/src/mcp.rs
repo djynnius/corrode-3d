@@ -133,6 +133,16 @@ const MAX_SECONDS: Field = may(
     "Reference renderer: stop adding samples after this long.",
 );
 const EXPOSURE: Field = may("exposure", Kind::Number, "Brightness adjustment in stops.");
+const ENCODING: Field = may(
+    "encoding",
+    Kind::Choice(&["display", "acescct", "logc3", "logc4", "slog3", "log3g10"]),
+    "What the picture is written as: for the display, or a camera's log recording with no tone curve. Defaults to the project's look.",
+);
+const LUT: Field = may(
+    "lut",
+    Kind::Text,
+    "Path of a .cube file with a 3D table to put the picture through after its encoding: a show LUT. Defaults to the project's look.",
+);
 const WIDTH: Field = may("width", Kind::Whole, "Width of the picture in pixels.");
 const HEIGHT: Field = may("height", Kind::Whole, "Height of the picture in pixels.");
 const PROJECT: Field = must("project", Kind::Text, "Path of the project file.");
@@ -238,6 +248,8 @@ const TOOLS: &[Tool] = &[
                 "With an .exr output: also store depth, normals, base colour and object and material numbers.",
             ),
             EXPOSURE,
+            ENCODING,
+            LUT,
         ],
         writes: Writes::Picture,
         size: &["--height", "540"],
@@ -280,6 +292,8 @@ const TOOLS: &[Tool] = &[
             SAMPLES,
             MAX_SECONDS,
             EXPOSURE,
+            ENCODING,
+            LUT,
         ],
         writes: Writes::Folder,
         size: &["--height", "540"],
@@ -631,6 +645,8 @@ const TOOLS: &[Tool] = &[
                 "With an .exr output: also store depth, normals, base colour and object and material numbers.",
             ),
             EXPOSURE,
+            ENCODING,
+            LUT,
         ],
         writes: Writes::Picture,
         size: &["--width", "960", "--height", "540"],

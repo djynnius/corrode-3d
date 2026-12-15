@@ -243,6 +243,9 @@ impl Screen {
             self.bind_group = None;
         }
 
+        if let Some(lut) = player.take_show_lut() {
+            self.renderer.set_lut(Some(&lut));
+        }
         let mut again = false;
         match player.look(place.width as f32 / place.height as f32) {
             Look::Render { view, settings } => {

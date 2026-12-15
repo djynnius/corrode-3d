@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use corrode_core::frame::Frame;
 use corrode_core::glam::{Quat, Vec3};
+use corrode_core::grade::Lut;
 use corrode_core::render::{Exposure, RenderSettings};
 use corrode_core::scene::{Projection, Scene, View};
 use corrode_film::project::{Project, Shot};
@@ -201,6 +202,8 @@ struct Film {
     open: Option<Open>,
     /// The picture to compare each shot with, found on first need.
     references: HashMap<usize, Option<Arc<Frame>>>,
+    /// The show LUT, until the screen has taken it.
+    lut: Option<Lut>,
 }
 
 impl Film {
@@ -346,6 +349,15 @@ impl Player {
     }
 
     /// Watch a film. `files` is where its models and references are.
+    /// The project's show LUT, handed over once for the screen's
+    /// renderer to keep.
+    pub fn take_show_lut(&mut self) -> Option<Lut> {
+        match &mut self.content {
+            Content::Film(film) => film.lut.take(),
+            Content::Scene(_) => None,
+        }
+    }
+
     pub fn film(project: Project, files: Files) -> Self {
         let mut slots = Vec::new();
         let mut blocks = Vec::new();
@@ -366,8 +378,26 @@ impl Player {
             .last()
             .map_or(0, |last| last.start + u64::from(last.frames));
         let gate = Gate::of(&project);
+        // The show LUT, if the project has one that can be read.
+        let lut = project
+            .look
+            .as_ref()
+            .and_then(|look| look.lut.as_deref())
+            .and_then(|name| {
+                let read = files.read(name).and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|_| format!("{name} is not text"))
+                });
+                match read.and_then(|text| Lut::parse(&text)) {
+                    Ok(lut) => Some(lut),
+                    Err(problem) => {
+                        log::warn!("the show LUT is left off: {problem}");
+                        None
+                    }
+                }
+            });
         Self::new(
             Content::Film(Box::new(Film {
+                lut,
                 project,
                 files,
                 gate,
@@ -666,6 +696,12 @@ impl Player {
                     view,
                     settings: RenderSettings {
                         exposure,
+                        encoding: film
+                            .project
+                            .look
+                            .as_ref()
+                            .map(|look| look.encoding())
+                            .unwrap_or_default(),
                         ..RenderSettings::default()
                     },
                 }

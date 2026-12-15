@@ -24,6 +24,7 @@ use crate::color::{self, Display};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::frame::Frame;
 use crate::gpu::Gpu;
+use crate::grade::{Encoding, Lut};
 use crate::scene::{
     AlphaMode, Environment, LightKind, Material, Scene, Vertex, View, Wrap, rotation_looking_along,
 };
@@ -91,6 +92,9 @@ pub struct RenderSettings {
     pub tone_mapping: ToneMapping,
     /// The display the picture is encoded for.
     pub display: Display,
+    /// Write the picture as a camera's log recording instead, with no
+    /// tone curve, for a show LUT or a grade to finish.
+    pub encoding: Encoding,
     /// Whether the brightest directional light casts shadows.
     pub shadows: bool,
     /// How many points across the lens opening to render from when the view
@@ -105,6 +109,7 @@ impl Default for RenderSettings {
             exposure_stops: 0.0,
             tone_mapping: ToneMapping::Aces,
             display: Display::Srgb,
+            encoding: Encoding::Display,
             shadows: true,
             lens_samples: 64,
         }
@@ -220,6 +225,11 @@ struct OutputUniform {
     rrt_saturation: [[f32; 4]; 3],
     xyz_from_ap1: [[f32; 4]; 3],
     display_from_dimmed_xyz: [[f32; 4]; 3],
+    camera_from_working: [[f32; 4]; 3],
+    lut_min: [f32; 3],
+    encoding: u32,
+    lut_scale: [f32; 3],
+    lut_size: f32,
 }
 
 /// Which variant of the surface pipeline a draw needs.
@@ -332,6 +342,11 @@ pub struct Renderer {
 
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
+
+    lut_layout: wgpu::BindGroupLayout,
+    lut_bind_group: wgpu::BindGroup,
+    /// The show LUT in use: its size and the input range it covers.
+    lut: Option<(u32, [f32; 3], [f32; 3])>,
 
     targets: Option<Targets>,
 }
@@ -462,6 +477,73 @@ fn texture_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+/// A show LUT as a 3D texture with its sampler.
+fn lut_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    size: u32,
+    data: &[[f32; 3]],
+) -> wgpu::BindGroup {
+    let extent = wgpu::Extent3d {
+        width: size,
+        height: size,
+        depth_or_array_layers: size,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("corrode show lut"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let halves: Vec<u16> = data
+        .iter()
+        .flat_map(|[r, g, b]| [*r, *g, *b, 1.0].map(crate::exr::half_from_f32))
+        .collect();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&halves),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size * 8),
+            rows_per_image: Some(size),
+        },
+        extent,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("corrode show lut"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("corrode show lut"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &texture.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    })
 }
 
 fn texture_binding<'a>(
@@ -824,6 +906,30 @@ impl Renderer {
             cache: None,
         });
 
+        let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode show lut"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        // Until a show LUT is given, a table that is never looked at.
+        let lut_bind_group = lut_group(&device, &queue, &lut_layout, 2, &[[0.0; 3]; 8]);
+
         let output_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("corrode output"),
             source: wgpu::ShaderSource::Wgsl(include_str!("output.wgsl").into()),
@@ -831,7 +937,7 @@ impl Renderer {
         let output_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("corrode output"),
-                bind_group_layouts: &[Some(&output_layout)],
+                bind_group_layouts: &[Some(&output_layout), Some(&lut_layout)],
                 immediate_size: 0,
             });
         let output_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -883,6 +989,9 @@ impl Renderer {
             output_pipeline,
             white,
             flat_normal,
+            lut_layout,
+            lut_bind_group,
+            lut: None,
             targets: None,
         }
     }
@@ -1498,6 +1607,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.output_pipeline);
+                pass.set_bind_group(1, &self.lut_bind_group, &[]);
                 let source = match &targets.averaging {
                     Some(averaging) if sample_count > 1 => &averaging.output_accumulated[slot],
                     _ => &targets.output_single,
@@ -1522,6 +1632,7 @@ impl Renderer {
         let display_from_xyz = color::xyz_from_rgb(&display).inverse()
             * color::white_adaptation(AP1.white, display.white);
 
+        let lut = self.lut;
         OutputUniform {
             exposure: (settings.exposure.multiplier() * f64::from(settings.exposure_stops).exp2())
                 as f32,
@@ -1549,6 +1660,35 @@ impl Renderer {
                     * color::saturation(0.93, luminance)
                     * xyz_from_ap1.inverse(),
             ),
+            camera_from_working: color::shader_matrix(
+                settings
+                    .encoding
+                    .gamut()
+                    .map_or(glam::DMat3::IDENTITY, |gamut| {
+                        color::rgb_from_rgb(&gamut, &AP1)
+                    }),
+            ),
+            encoding: settings.encoding.code(),
+            lut_min: lut.map_or([0.0; 3], |(_, low, _)| low),
+            lut_scale: lut.map_or([1.0; 3], |(_, low, high)| {
+                [0, 1, 2].map(|channel| 1.0 / (high[channel] - low[channel]))
+            }),
+            lut_size: lut.map_or(0.0, |(size, ..)| size as f32),
+        }
+    }
+
+    /// Put every picture through a show LUT, after its encoding, or stop
+    /// doing so. It stays until changed.
+    pub fn set_lut(&mut self, lut: Option<&Lut>) {
+        self.lut = lut.map(|lut| (lut.size, lut.domain_min, lut.domain_max));
+        if let Some(lut) = lut {
+            self.lut_bind_group = lut_group(
+                &self.device,
+                &self.queue,
+                &self.lut_layout,
+                lut.size,
+                &lut.data,
+            );
         }
     }
 
@@ -1660,6 +1800,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.output_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(1, &self.lut_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);

@@ -1132,6 +1132,118 @@ fn patches_a_project_and_says_which_shots_changed() {
 }
 
 #[test]
+fn writes_pictures_as_camera_log_and_through_a_show_lut() {
+    let project = example_project("grade", |_| {});
+    let folder = project.parent().unwrap().to_owned();
+    let shoot = |name: &str, more: &[&str]| {
+        let picture = folder.join(name);
+        let mut args = vec![
+            "shot",
+            project.to_str().unwrap(),
+            "1B",
+            "--height",
+            "90",
+            "-o",
+        ];
+        args.push(picture.to_str().unwrap());
+        args.extend(more);
+        let output = corrode(&args);
+        assert!(output.status.success(), "{output:?}");
+        Frame::from_png(&std::fs::read(&picture).unwrap()).unwrap()
+    };
+    let mean = |picture: &Frame| {
+        let mut sum = [0.0f64; 3];
+        for pixel in picture.rgba.chunks_exact(4) {
+            for channel in 0..3 {
+                sum[channel] += f64::from(pixel[channel]);
+            }
+        }
+        sum.map(|total| total / f64::from(picture.width * picture.height))
+    };
+    let spread = |picture: &Frame| {
+        let (mut low, mut high) = (255u8, 0u8);
+        for pixel in picture.rgba.chunks_exact(4) {
+            low = low.min(pixel[1]);
+            high = high.max(pixel[1]);
+        }
+        high - low
+    };
+    // Log is flat: black sits well up from zero and nothing nears white.
+    let plain = shoot("plain.png", &[]);
+    let log = shoot("log.png", &["--encoding", "logc3"]);
+    assert!(
+        spread(&log) < spread(&plain),
+        "{} {}",
+        spread(&log),
+        spread(&plain)
+    );
+    let darkest = log
+        .rgba
+        .chunks_exact(4)
+        .map(|pixel| pixel[1])
+        .min()
+        .unwrap();
+    assert!(
+        darkest >= 23,
+        "LogC3 black is 0.0928, or 23 of 255; got {darkest}"
+    );
+
+    // A show LUT that keeps only red, written beside the project.
+    let mut cube = String::from("TITLE \"red only\"\nLUT_3D_SIZE 2\n");
+    for index in 0..8 {
+        cube += &format!("{} 0 0\n", index & 1);
+    }
+    std::fs::write(folder.join("show.cube"), &cube).unwrap();
+    let red = shoot(
+        "red.png",
+        &["--lut", folder.join("show.cube").to_str().unwrap()],
+    );
+    let [r, g, b] = mean(&red);
+    assert!(r > 10.0 && g == 0.0 && b == 0.0, "{r} {g} {b}");
+    assert!((r - mean(&plain)[0]).abs() < 1.0);
+
+    // The project can say both, and the command line overrides it.
+    let text = std::fs::read_to_string(&project).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    value["look"] = serde_json::json!({ "encoding": "logc3", "lut": "show.cube" });
+    std::fs::write(&project, value.to_string()).unwrap();
+    let both = shoot("both.png", &[]);
+    let [r, g, b] = mean(&both);
+    assert!(
+        (r - mean(&log)[0]).abs() < 1.0 && g == 0.0 && b == 0.0,
+        "{r} {g} {b}"
+    );
+    let shown = shoot("shown.png", &["--encoding", "display"]);
+    assert!((mean(&shown)[0] - mean(&red)[0]).abs() < 1.0);
+
+    // A table that cannot be read, and an encoding nobody makes.
+    std::fs::write(folder.join("show.cube"), "LUT_1D_SIZE 4\n").unwrap();
+    let output = corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "1B",
+        "-o",
+        folder.join("x.png").to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        said.contains("show.cube") && said.contains("only 3D tables"),
+        "{said}"
+    );
+    value["look"] = serde_json::json!({ "encoding": "cineon" });
+    std::fs::write(&project, value.to_string()).unwrap();
+    let output = corrode(&["validate", project.to_str().unwrap()]);
+    let said = String::from_utf8_lossy(&output.stderr).into_owned()
+        + &String::from_utf8_lossy(&output.stdout);
+    assert!(
+        said.contains("look.encoding: \"cineon\" is not one of display, acescct, logc3"),
+        "{said}"
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn checks_that_a_scene_cuts_together() {
     // The example film holds to its line.
     let project = example_project("continuity", |_| {});

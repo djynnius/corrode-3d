@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use corrode_core::glam::Vec3;
+use corrode_core::grade::Encoding;
 
 use crate::animate::{Animated, Ease};
 use crate::filmbacks;
@@ -50,6 +51,35 @@ pub struct Project {
     /// Pictures and films to work from.
     #[serde(default)]
     pub references: Vec<Reference>,
+    /// How pictures are written for the show's colour pipeline.
+    #[serde(default)]
+    pub look: Option<LookSpec>,
+}
+
+/// The show's colour pipeline: what the camera records, and the table
+/// that turns that into the picture people watch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LookSpec {
+    /// What pictures are written as: `display` (the default), or a
+    /// camera's log recording, with no tone curve: `acescct`, `logc3`,
+    /// `logc4`, `slog3` or `log3g10`.
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// A `.cube` file with a 3D table, relative to the project file, that
+    /// every picture is put through after its encoding: a show LUT.
+    #[serde(default)]
+    pub lut: Option<String>,
+}
+
+impl LookSpec {
+    /// The encoding asked for.
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+            .as_deref()
+            .and_then(Encoding::from_name)
+            .unwrap_or_default()
+    }
 }
 
 fn default_frame_rate() -> String {
@@ -1103,6 +1133,20 @@ impl Project {
             }
         }
 
+        if let Some(look) = &self.look {
+            if let Some(name) = &look.encoding
+                && Encoding::from_name(name).is_none()
+            {
+                let names: Vec<&str> = Encoding::ALL.iter().map(|known| known.name()).collect();
+                problems.push(format!(
+                    "look.encoding: \"{name}\" is not one of {}",
+                    names.join(", ")
+                ));
+            }
+            if look.lut.as_deref().is_some_and(|lut| lut.trim().is_empty()) {
+                problems.push("look.lut: needs the name of a .cube file".into());
+            }
+        }
         problems.extend(Reference::problems(&self.references));
         for (s, sequence) in self.sequences.iter().enumerate() {
             for (c, scene) in sequence.scenes.iter().enumerate() {

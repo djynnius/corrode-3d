@@ -305,6 +305,7 @@ pub fn sheets(args: &SheetArgs) -> Result<SheetsMade, String> {
     let folder = film::folder_of(&args.project);
     let mut stages = Stages::new(&project, &args.project);
     let mut studio: Option<Studio> = None;
+    let mut encoding = corrode_core::grade::Encoding::Display;
     let mut made = Vec::new();
     let mut warnings = Vec::new();
     for entry in chosen {
@@ -347,7 +348,9 @@ pub fn sheets(args: &SheetArgs) -> Result<SheetsMade, String> {
             let report = query::report(&project, entry, stage, &camera, 0);
             let state = camera.at(&project, shot, stage, 0.0);
             if studio.is_none() {
-                studio = Some(Studio::open()?);
+                let mut opened = Studio::open()?;
+                encoding = opened.dress(&project, &args.project, None)?;
+                studio = Some(opened);
             }
             let studio = studio.as_mut().expect("just opened");
             let exposure = query::exposure_settings(&project, shot)
@@ -358,7 +361,7 @@ pub fn sheets(args: &SheetArgs) -> Result<SheetsMade, String> {
                 .render_frame(
                     &uploaded,
                     &state.view(&gate),
-                    &film::plain_settings(exposure),
+                    &film::plain_settings(exposure, encoding),
                     still_width,
                     still_height,
                 )

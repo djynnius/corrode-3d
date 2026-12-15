@@ -503,6 +503,17 @@ struct LookArgs {
     /// Do not cast shadows.
     #[arg(long)]
     no_shadows: bool,
+
+    /// What the picture is written as: for the display, or a camera's
+    /// log recording with no tone curve. Defaults to the project's
+    /// "look", or display.
+    #[arg(long, value_enum)]
+    encoding: Option<EncodingArg>,
+
+    /// A .cube file with a 3D table to put the picture through after its
+    /// encoding: a show LUT. Defaults to the project's "look".
+    #[arg(long, value_name = "FILE")]
+    lut: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -637,6 +648,16 @@ struct RenderArgs {
     #[arg(long)]
     no_shadows: bool,
 
+    /// What the picture is written as: for the display, or a camera's
+    /// log recording with no tone curve.
+    #[arg(long, value_enum, default_value_t = EncodingArg::Display)]
+    encoding: EncodingArg,
+
+    /// A .cube file with a 3D table to put the picture through after its
+    /// encoding: a show LUT.
+    #[arg(long, value_name = "FILE")]
+    lut: Option<PathBuf>,
+
     /// The camera's film or sensor format: a name from `corrode filmbacks`,
     /// or a size in millimetres such as 27.99x19.22.
     #[arg(long, default_value = corrode_film::filmbacks::DEFAULT, help_heading = "Camera")]
@@ -726,6 +747,44 @@ enum ToneMappingArg {
     Neutral,
     /// No curve; anything brighter than white is clipped.
     None,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EncodingArg {
+    /// Tone mapped and encoded for the display.
+    Display,
+    /// ACEScct, on the ACEScg primaries.
+    Acescct,
+    /// ARRI LogC3 at EI 800, on ARRI Wide Gamut 3.
+    Logc3,
+    /// ARRI LogC4, on ARRI Wide Gamut 4.
+    Logc4,
+    /// Sony S-Log3, on S-Gamut3.Cine.
+    Slog3,
+    /// RED Log3G10, on REDWideGamutRGB.
+    Log3g10,
+}
+
+impl EncodingArg {
+    fn encoding(self) -> corrode_core::grade::Encoding {
+        use corrode_core::grade::Encoding;
+        match self {
+            Self::Display => Encoding::Display,
+            Self::Acescct => Encoding::AcesCct,
+            Self::Logc3 => Encoding::LogC3,
+            Self::Logc4 => Encoding::LogC4,
+            Self::Slog3 => Encoding::SLog3,
+            Self::Log3g10 => Encoding::Log3G10,
+        }
+    }
+}
+
+/// Read a show LUT from a `.cube` file.
+fn read_lut(path: &std::path::Path) -> Result<corrode_core::grade::Lut, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read the LUT {}: {error}", path.display()))?;
+    corrode_core::grade::Lut::parse(&text)
+        .map_err(|problem| format!("the LUT {}: {problem}", path.display()))
 }
 
 #[derive(Clone, Copy, ValueEnum)]

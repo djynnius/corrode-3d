@@ -14,6 +14,7 @@ pub mod exr;
 pub mod frame;
 pub mod gltf_import;
 pub mod gpu;
+pub mod grade;
 pub mod ies;
 pub mod render;
 pub mod scene;

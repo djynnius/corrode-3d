@@ -393,9 +393,13 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
             DisplayArg::Srgb => Display::Srgb,
             DisplayArg::Rec709 => Display::Rec709,
         },
+        encoding: args.encoding.encoding(),
         shadows: !args.no_shadows,
         lens_samples: args.dof_samples,
     };
+    if let Some(lut) = &args.lut {
+        renderer.set_lut(Some(&crate::read_lut(lut)?));
+    }
     let started = Instant::now();
     let traced = if use_reference {
         Some(reference::render(
