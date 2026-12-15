@@ -30,9 +30,6 @@ be used from your own program in Rust or JavaScript.
 
 ## Install
 
-The first release is not out yet, and the downloads below start working with it.
-Until then, [build from source](#build-from-source).
-
 Linux and macOS:
 
 ```sh

@@ -2,23 +2,26 @@
 
 ## Install
 
-The first release is not out yet, so for now build it from source. You need
-[Rust](https://rustup.rs) and a C linker:
-
-```sh
-cargo install --git https://github.com/djynnius/corrode-3d corrode corrode-view
-```
-
-That gives you `corrode`, the command, and `corrode-view`, the viewer.
-
-Once there is a release, these will fetch it ready built:
+Linux and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/djynnius/corrode-3d/main/install.sh | sh
 ```
 
+Windows (PowerShell):
+
 ```powershell
 irm https://raw.githubusercontent.com/djynnius/corrode-3d/main/install.ps1 | iex
+```
+
+That gives you `corrode`, the command, and `corrode-view`, the viewer. For
+Android there is the viewer alone, as an `.apk` on the
+[latest release](https://github.com/djynnius/corrode-3d/releases/latest).
+
+To build it yourself instead, you need [Rust](https://rustup.rs) and a C linker:
+
+```sh
+cargo install --git https://github.com/djynnius/corrode-3d corrode corrode-view
 ```
 
 Check that the machine can render:
