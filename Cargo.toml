@@ -12,6 +12,8 @@ repository = "https://github.com/djynnius/corrode-3d"
 [workspace.dependencies]
 corrode-core = { path = "crates/corrode-core", version = "0.0.1" }
 wgpu = "31"
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 
 [profile.release]

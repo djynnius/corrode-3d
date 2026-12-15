@@ -8,4 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+gltf = { version = "1.4", features = ["KHR_lights_punctual", "KHR_materials_emissive_strength"] }
+png = "0.18"
 wgpu.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster = "1"

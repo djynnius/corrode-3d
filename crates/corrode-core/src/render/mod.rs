@@ -1,0 +1,1300 @@
+//! The preview renderer: a rasteriser for fast, physically based stills and
+//! interactive viewing.
+//!
+//! A frame is drawn in three passes: the scene from the shadow-casting
+//! light, the scene from the camera into a high-dynamic-range target, and a
+//! final pass that applies exposure, tone mapping and display encoding.
+
+mod textures;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3, Vec4};
+use wgpu::util::DeviceExt;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::frame::Frame;
+use crate::gpu::Gpu;
+use crate::scene::{
+    AlphaMode, Environment, LightKind, Material, Scene, Vertex, View, Wrap, rotation_looking_along,
+};
+
+/// The most lights the renderer will use from one scene.
+pub const MAX_LIGHTS: usize = 16;
+
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const SHADOW_SIZE: u32 = 2048;
+/// Each object's data starts on a multiple of this, which every backend
+/// accepts as an offset.
+const OBJECT_STRIDE: u64 = 256;
+
+/// How scene light is compressed into the range a display can show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapping {
+    /// The Khronos PBR Neutral curve: colours stay true to their materials
+    /// and highlights roll off to white.
+    #[default]
+    Neutral,
+    /// No curve. Anything brighter than white is clipped.
+    None,
+}
+
+/// Choices that affect how a frame looks but not what is in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderSettings {
+    /// Brightness adjustment in stops. Each stop doubles the light.
+    pub exposure_stops: f32,
+    pub tone_mapping: ToneMapping,
+    /// Whether the brightest directional light casts shadows.
+    pub shadows: bool,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            exposure_stops: 0.0,
+            tone_mapping: ToneMapping::Neutral,
+            shadows: true,
+        }
+    }
+}
+
+/// Why a frame could not be rendered to memory.
+#[derive(Debug)]
+pub enum RenderError {
+    /// The picture is larger than this graphics device can render.
+    TooLarge { width: u32, height: u32, max: u32 },
+    /// The picture has no area.
+    Empty,
+    /// The renderer was made for a window, not for 8-bit sRGB pictures.
+    WrongOutputFormat(wgpu::TextureFormat),
+    /// The finished picture could not be read back from the device.
+    Readback(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { width, height, max } => write!(
+                f,
+                "{width}x{height} is too large; this device can render at most {max} pixels on a side"
+            ),
+            Self::Empty => write!(f, "width and height must both be at least 1"),
+            Self::WrongOutputFormat(format) => write!(
+                f,
+                "this renderer outputs {format:?}, but pictures need Rgba8UnormSrgb"
+            ),
+            Self::Readback(reason) => {
+                write!(
+                    f,
+                    "could not read the picture back from the device: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightUniform {
+    position: [f32; 3],
+    kind: u32,
+    direction: [f32; 3],
+    range: f32,
+    color: [f32; 3],
+    pad: f32,
+    cone: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUniform {
+    clip_from_world: [[f32; 4]; 4],
+    shadow_from_world: [[f32; 4]; 4],
+    camera_position: [f32; 3],
+    light_count: u32,
+    sky: [f32; 3],
+    shadow_light: i32,
+    ground: [f32; 3],
+    shadow_texel: f32,
+    shadow_offset: f32,
+    pad: [f32; 3],
+    lights: [LightUniform; MAX_LIGHTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialUniform {
+    base_color: [f32; 4],
+    emissive: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    normal_scale: f32,
+    occlusion_strength: f32,
+    alpha_cutoff: f32,
+    has_normal_map: u32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ObjectUniform {
+    world_from_model: [[f32; 4]; 4],
+    normal_from_model: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OutputUniform {
+    exposure: f32,
+    tone_mapping: u32,
+    encode_srgb: u32,
+    pad: u32,
+}
+
+/// Which variant of the surface pipeline a draw needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PipelineKey {
+    blend: bool,
+    double_sided: bool,
+    /// The object is mirrored, which turns its triangles the other way round.
+    mirrored: bool,
+}
+
+impl PipelineKey {
+    fn index(self) -> usize {
+        usize::from(self.blend)
+            | usize::from(self.double_sided) << 1
+            | usize::from(self.mirrored) << 2
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self {
+            blend: index & 1 != 0,
+            double_sided: index & 2 != 0,
+            mirrored: index & 4 != 0,
+        }
+    }
+}
+
+struct Draw {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+    material: usize,
+    object_offset: u32,
+    pipeline: PipelineKey,
+    /// Middle of the object in the world, used to order see-through things.
+    center: Vec3,
+}
+
+/// A scene copied to the graphics device, ready to render any number of
+/// times.
+pub struct SceneGpu {
+    draws: Vec<Draw>,
+    materials: Vec<wgpu::BindGroup>,
+    objects: wgpu::BindGroup,
+    lights: Vec<LightUniform>,
+    /// Index into `lights` of the light that casts shadows, with the way it
+    /// travels.
+    shadow_light: Option<(usize, Vec3)>,
+    center: Vec3,
+    radius: f32,
+    environment: Environment,
+    /// Lights left out because the scene has more than [`MAX_LIGHTS`].
+    pub lights_dropped: usize,
+}
+
+/// Targets that depend on the size of the picture.
+struct Targets {
+    width: u32,
+    height: u32,
+    /// Multisampled colour, when multisampling is on.
+    color: Option<wgpu::TextureView>,
+    /// Single-sample colour that the output pass reads.
+    resolved: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    output_bind_group: wgpu::BindGroup,
+}
+
+/// The preview renderer.
+pub struct Renderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    output_format: wgpu::TextureFormat,
+    sample_count: u32,
+    max_size: u32,
+    anisotropy: u16,
+
+    frame_buffer: wgpu::Buffer,
+    frame_bind_group: wgpu::BindGroup,
+    shadow_buffer: wgpu::Buffer,
+    shadow_bind_group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    output_buffer: wgpu::Buffer,
+
+    material_layout: wgpu::BindGroupLayout,
+    object_layout: wgpu::BindGroupLayout,
+    output_layout: wgpu::BindGroupLayout,
+
+    surface_pipelines: Vec<wgpu::RenderPipeline>,
+    shadow_pipeline: wgpu::RenderPipeline,
+    output_pipeline: wgpu::RenderPipeline,
+
+    white: wgpu::TextureView,
+    flat_normal: wgpu::TextureView,
+
+    targets: Option<Targets>,
+}
+
+fn uniform_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    size: u64,
+    dynamic: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+fn texture_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn texture_binding<'a>(
+    binding: u32,
+    view: &'a Option<wgpu::TextureView>,
+    fallback: &'a wgpu::TextureView,
+) -> wgpu::BindGroupEntry<'a> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view.as_ref().unwrap_or(fallback)),
+    }
+}
+
+impl Renderer {
+    /// Make a renderer whose finished frames have the given format.
+    ///
+    /// Use the surface's format when drawing to a window, and
+    /// `Rgba8UnormSrgb` for [`Renderer::render_frame`].
+    pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat) -> Self {
+        let device = gpu.device.clone();
+        let queue = gpu.queue.clone();
+
+        // Use 4x multisampling where the device can both draw and resolve
+        // the formats involved.
+        let supports = |format: wgpu::TextureFormat, resolve: bool| {
+            let flags = gpu.adapter.get_texture_format_features(format).flags;
+            flags.sample_count_supported(4)
+                && (!resolve
+                    || flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE))
+        };
+        let sample_count = if supports(HDR_FORMAT, true) && supports(DEPTH_FORMAT, false) {
+            4
+        } else {
+            1
+        };
+        let anisotropy = if gpu
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING)
+        {
+            8
+        } else {
+            1
+        };
+
+        let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode frame"),
+            entries: &[
+                uniform_entry(0, both, size_of::<FrameUniform>() as u64, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode material"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    size_of::<MaterialUniform>() as u64,
+                    false,
+                ),
+                texture_entry(1, true),
+                texture_entry(2, true),
+                texture_entry(3, true),
+                texture_entry(4, true),
+                texture_entry(5, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode object"),
+            entries: &[uniform_entry(
+                0,
+                wgpu::ShaderStages::VERTEX,
+                size_of::<ObjectUniform>() as u64,
+                true,
+            )],
+        });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode shadow"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX, 64, false)],
+        });
+        let output_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode output"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    size_of::<OutputUniform>() as u64,
+                    false,
+                ),
+                texture_entry(1, false),
+            ],
+        });
+
+        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corrode frame"),
+            size: size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corrode shadow"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corrode output"),
+            size: size_of::<OutputUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("corrode shadow map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIZE,
+                height: SHADOW_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let shadow_view = shadow_texture.create_view(&Default::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("corrode shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corrode frame"),
+            layout: &frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corrode shadow"),
+            layout: &shadow_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_buffer.as_entire_binding(),
+            }],
+        });
+
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x2,
+                3 => Float32x4,
+            ],
+        };
+
+        // Surface pipelines, one for each combination of blending, culling
+        // and winding.
+        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("corrode scene"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+        });
+        let surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("corrode surface"),
+            bind_group_layouts: &[
+                Some(&frame_layout),
+                Some(&material_layout),
+                Some(&object_layout),
+            ],
+            immediate_size: 0,
+        });
+        let surface_pipelines = (0..8)
+            .map(PipelineKey::from_index)
+            .map(|key| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("corrode surface"),
+                    layout: Some(&surface_layout),
+                    vertex: wgpu::VertexState {
+                        module: &scene_shader,
+                        entry_point: Some("vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(vertex_layout.clone())],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        front_face: if key.mirrored {
+                            wgpu::FrontFace::Cw
+                        } else {
+                            wgpu::FrontFace::Ccw
+                        },
+                        cull_mode: (!key.double_sided).then_some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        // See-through surfaces are hidden by nearer things
+                        // but do not hide what is behind them.
+                        depth_write_enabled: Some(!key.blend),
+                        // Depth is reversed: nearer is greater.
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: sample_count,
+                        ..Default::default()
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &scene_shader,
+                        entry_point: Some("fragment"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: HDR_FORMAT,
+                            blend: key.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .collect();
+
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("corrode shadow"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
+        });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("corrode shadow"),
+                bind_group_layouts: &[Some(&shadow_layout), Some(&object_layout)],
+                immediate_size: 0,
+            });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("corrode shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout.clone())],
+            },
+            // Draw both sides, so thin and open shapes still cast shadows.
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                // Push depths back a little so surfaces do not shadow
+                // themselves.
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let output_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("corrode output"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("output.wgsl").into()),
+        });
+        let output_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("corrode output"),
+                bind_group_layouts: &[Some(&output_layout)],
+                immediate_size: 0,
+            });
+        let output_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("corrode output"),
+            layout: Some(&output_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &output_shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &output_shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(output_format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let white = textures::solid(&device, &queue, [255; 4]);
+        let flat_normal = textures::solid(&device, &queue, [128, 128, 255, 255]);
+
+        Self {
+            max_size: device.limits().max_texture_dimension_2d,
+            device,
+            queue,
+            output_format,
+            sample_count,
+            anisotropy,
+            frame_buffer,
+            frame_bind_group,
+            shadow_buffer,
+            shadow_bind_group,
+            shadow_view,
+            output_buffer,
+            material_layout,
+            object_layout,
+            output_layout,
+            surface_pipelines,
+            shadow_pipeline,
+            output_pipeline,
+            white,
+            flat_normal,
+            targets: None,
+        }
+    }
+
+    /// The largest width or height this renderer can produce, in pixels.
+    pub fn max_size(&self) -> u32 {
+        self.max_size
+    }
+
+    /// Samples taken per pixel to smooth edges: 4, or 1 where the device
+    /// cannot multisample.
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Copy a scene to the graphics device.
+    pub fn upload(&self, scene: &Scene) -> SceneGpu {
+        let world = scene.world_matrices();
+
+        // Textures, made on first use. The same image may be needed both as
+        // colour and as plain data, so the two are kept apart.
+        let mut texture_views: HashMap<(usize, bool), wgpu::TextureView> = HashMap::new();
+        let mut samplers: HashMap<(Wrap, Wrap, bool, u16), wgpu::Sampler> = HashMap::new();
+
+        let fallback_material = Material::default();
+        let material_count = scene.materials.len();
+        let materials = scene
+            .materials
+            .iter()
+            .chain(std::iter::once(&fallback_material))
+            .map(|material| {
+                let mut view = |texture: Option<usize>, is_color: bool| {
+                    let texture = scene.textures.get(texture?)?;
+                    let image = scene.images.get(texture.image)?;
+                    Some(
+                        texture_views
+                            .entry((texture.image, is_color))
+                            .or_insert_with(|| {
+                                textures::upload(
+                                    &self.device,
+                                    &self.queue,
+                                    image,
+                                    is_color,
+                                    self.max_size,
+                                )
+                            })
+                            .clone(),
+                    )
+                };
+                let base_color = view(material.base_color_texture, true);
+                let metallic_roughness = view(material.metallic_roughness_texture, false);
+                let normal = view(material.normal_texture, false);
+                let occlusion = view(material.occlusion_texture, false);
+                let emissive = view(material.emissive_texture, true);
+
+                // One sampler serves all of a material's textures; it follows
+                // the first texture the material has.
+                let first_texture = material
+                    .textures()
+                    .find_map(|index| scene.textures.get(index));
+                let sampling = first_texture
+                    .map_or((Wrap::Repeat, Wrap::Repeat, true), |texture| {
+                        (texture.wrap_u, texture.wrap_v, texture.smooth)
+                    });
+                // Anisotropic filtering only helps real textures. It is left
+                // off for plain materials because some software drivers
+                // return invalid values from it when texture coordinates do
+                // not change across a surface, as on meshes that have none.
+                let anisotropy = if first_texture.is_some() && sampling.2 {
+                    self.anisotropy
+                } else {
+                    1
+                };
+                let sampling = (sampling.0, sampling.1, sampling.2, anisotropy);
+                let sampler = samplers.entry(sampling).or_insert_with(|| {
+                    let address = |wrap| match wrap {
+                        Wrap::Repeat => wgpu::AddressMode::Repeat,
+                        Wrap::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
+                        Wrap::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+                    };
+                    let smooth = sampling.2;
+                    self.device.create_sampler(&wgpu::SamplerDescriptor {
+                        label: Some("corrode material"),
+                        address_mode_u: address(sampling.0),
+                        address_mode_v: address(sampling.1),
+                        mag_filter: if smooth {
+                            wgpu::FilterMode::Linear
+                        } else {
+                            wgpu::FilterMode::Nearest
+                        },
+                        min_filter: wgpu::FilterMode::Linear,
+                        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                        // Anisotropic filtering needs every filter to be
+                        // linear, which `smooth` guarantees.
+                        anisotropy_clamp: anisotropy,
+                        ..Default::default()
+                    })
+                });
+
+                let uniform = MaterialUniform {
+                    base_color: material.base_color,
+                    emissive: material.emissive,
+                    metallic: material.metallic,
+                    roughness: material.roughness,
+                    normal_scale: material.normal_scale,
+                    occlusion_strength: material.occlusion_strength,
+                    alpha_cutoff: match material.alpha_mode {
+                        AlphaMode::Mask { cutoff } => cutoff,
+                        AlphaMode::Opaque | AlphaMode::Blend => -1.0,
+                    },
+                    has_normal_map: u32::from(normal.is_some()),
+                    pad: [0; 3],
+                };
+                let buffer = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("corrode material"),
+                        contents: bytemuck::bytes_of(&uniform),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                let texture = texture_binding;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("corrode material"),
+                    layout: &self.material_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        texture(1, &base_color, &self.white),
+                        texture(2, &metallic_roughness, &self.white),
+                        texture(3, &normal, &self.flat_normal),
+                        texture(4, &occlusion, &self.white),
+                        texture(5, &emissive, &self.white),
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                })
+            })
+            .collect();
+
+        // One draw for each primitive of each placed mesh.
+        let mut draws = Vec::new();
+        let mut object_data: Vec<u8> = Vec::new();
+        for (node, matrix) in scene.nodes.iter().zip(&world) {
+            let Some(mesh) = node.mesh.and_then(|index| scene.meshes.get(index)) else {
+                continue;
+            };
+            let mut object_offset = None;
+            for primitive in &mesh.primitives {
+                if primitive.indices.is_empty() || primitive.vertices.is_empty() {
+                    continue;
+                }
+                // Primitives of one mesh share the node's object data.
+                let offset = *object_offset.get_or_insert_with(|| {
+                    let offset = object_data.len();
+                    let uniform = ObjectUniform {
+                        world_from_model: matrix.to_cols_array_2d(),
+                        normal_from_model: matrix.inverse().transpose().to_cols_array_2d(),
+                    };
+                    object_data.extend_from_slice(bytemuck::bytes_of(&uniform));
+                    object_data.resize(offset + OBJECT_STRIDE as usize, 0);
+                    offset as u32
+                });
+
+                let material_index = primitive
+                    .material
+                    .filter(|&index| index < material_count)
+                    .unwrap_or(material_count);
+                let material = scene
+                    .materials
+                    .get(material_index)
+                    .unwrap_or(&fallback_material);
+
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for vertex in &primitive.vertices {
+                    let point = Vec3::from(vertex.position);
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+
+                draws.push(Draw {
+                    vertices: self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("corrode vertices"),
+                            contents: bytemuck::cast_slice(&primitive.vertices),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                    indices: self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("corrode indices"),
+                            contents: bytemuck::cast_slice(&primitive.indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        }),
+                    index_count: primitive.indices.len() as u32,
+                    material: material_index,
+                    object_offset: offset,
+                    pipeline: PipelineKey {
+                        blend: material.alpha_mode == AlphaMode::Blend,
+                        double_sided: material.double_sided,
+                        mirrored: matrix.determinant() < 0.0,
+                    },
+                    center: matrix.transform_point3((min + max) * 0.5),
+                });
+            }
+        }
+        if object_data.is_empty() {
+            object_data.resize(OBJECT_STRIDE as usize, 0);
+        }
+        let object_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("corrode objects"),
+                contents: &object_data,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let objects = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corrode objects"),
+            layout: &self.object_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &object_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<ObjectUniform>() as u64),
+                }),
+            }],
+        });
+
+        // Lights, placed in the world.
+        let mut lights = Vec::new();
+        let mut lights_dropped = 0;
+        let mut shadow_light: Option<(usize, Vec3, f32)> = None;
+        for (node, matrix) in scene.nodes.iter().zip(&world) {
+            let Some(light) = node.light.and_then(|index| scene.lights.get(index)) else {
+                continue;
+            };
+            if lights.len() == MAX_LIGHTS {
+                lights_dropped += 1;
+                continue;
+            }
+            let direction = matrix
+                .transform_vector3(Vec3::NEG_Z)
+                .normalize_or(Vec3::NEG_Z);
+            let color = Vec3::from(light.color) * light.intensity;
+            let (kind, range, cone) = match light.kind {
+                LightKind::Directional => {
+                    // The brightest directional light casts the shadows.
+                    let brightness = color.max_element();
+                    if shadow_light.is_none_or(|(_, _, best)| brightness > best) {
+                        shadow_light = Some((lights.len(), direction, brightness));
+                    }
+                    (0, None, [0.0; 4])
+                }
+                LightKind::Point { range } => (1, range, [0.0; 4]),
+                LightKind::Spot {
+                    range,
+                    inner_cone,
+                    outer_cone,
+                } => {
+                    let scale = 1.0 / (inner_cone.cos() - outer_cone.cos()).max(1e-3);
+                    (2, range, [scale, -outer_cone.cos() * scale, 0.0, 0.0])
+                }
+            };
+            lights.push(LightUniform {
+                position: matrix.transform_point3(Vec3::ZERO).to_array(),
+                kind,
+                direction: direction.to_array(),
+                range: range.unwrap_or(0.0),
+                color: color.to_array(),
+                pad: 0.0,
+                cone,
+            });
+        }
+
+        let bounds = scene.bounds();
+        SceneGpu {
+            draws,
+            materials,
+            objects,
+            lights,
+            shadow_light: shadow_light.map(|(index, direction, _)| (index, direction)),
+            center: bounds.map_or(Vec3::ZERO, |bounds| bounds.center()),
+            radius: bounds.map_or(1.0, |bounds| bounds.radius().max(1e-3)),
+            environment: scene.environment,
+            lights_dropped,
+        }
+    }
+
+    fn ensure_targets(&mut self, width: u32, height: u32) {
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|targets| targets.width == width && targets.height == height)
+        {
+            return;
+        }
+        let texture = |label, format, sample_count, usage| {
+            self.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default())
+        };
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let color = (self.sample_count > 1)
+            .then(|| texture("corrode colour", HDR_FORMAT, self.sample_count, attachment));
+        let resolved = texture(
+            "corrode resolved colour",
+            HDR_FORMAT,
+            1,
+            attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let depth = texture("corrode depth", DEPTH_FORMAT, self.sample_count, attachment);
+        let output_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corrode output"),
+            layout: &self.output_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.output_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&resolved),
+                },
+            ],
+        });
+        self.targets = Some(Targets {
+            width,
+            height,
+            color,
+            resolved,
+            depth,
+            output_bind_group,
+        });
+    }
+
+    /// Draw the scene into `target`, which must have this renderer's output
+    /// format and be `width` by `height` pixels.
+    pub fn render(
+        &mut self,
+        scene: &SceneGpu,
+        view: &View,
+        settings: &RenderSettings,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        let (width, height) = (width.max(1), height.max(1));
+        self.ensure_targets(width, height);
+
+        let aspect = width as f32 / height as f32;
+        let clip_from_world = view.projection_matrix(aspect) * view.view_matrix();
+
+        // Fit the shadow map around the whole scene, looking along the light.
+        let shadow = scene
+            .shadow_light
+            .filter(|_| settings.shadows && !scene.draws.is_empty());
+        let shadow_from_world = shadow.map_or(Mat4::IDENTITY, |(_, direction)| {
+            let radius = scene.radius;
+            let eye = scene.center - direction * radius;
+            let light_from_world =
+                Mat4::from_rotation_translation(rotation_looking_along(direction, Vec3::Y), eye)
+                    .inverse();
+            // Depth runs from 0 at the light to 1 at the far side.
+            let depth = radius * 2.0;
+            let clip_from_light = Mat4::from_cols(
+                Vec4::new(1.0 / radius, 0.0, 0.0, 0.0),
+                Vec4::new(0.0, 1.0 / radius, 0.0, 0.0),
+                Vec4::new(0.0, 0.0, -1.0 / depth, 0.0),
+                Vec4::new(0.0, 0.0, 0.0, 1.0),
+            );
+            clip_from_light * light_from_world
+        });
+
+        let mut lights = [LightUniform::zeroed(); MAX_LIGHTS];
+        lights[..scene.lights.len()].copy_from_slice(&scene.lights);
+        let texel = 1.0 / SHADOW_SIZE as f32;
+        let frame = FrameUniform {
+            clip_from_world: clip_from_world.to_cols_array_2d(),
+            shadow_from_world: shadow_from_world.to_cols_array_2d(),
+            camera_position: view.position.to_array(),
+            light_count: scene.lights.len() as u32,
+            sky: scene.environment.sky,
+            shadow_light: shadow.map_or(-1, |(index, _)| index as i32),
+            ground: scene.environment.ground,
+            shadow_texel: texel,
+            // One and a half texels, in metres.
+            shadow_offset: scene.radius * 2.0 * texel * 1.5,
+            pad: [0.0; 3],
+            lights,
+        };
+        self.queue
+            .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
+        self.queue.write_buffer(
+            &self.shadow_buffer,
+            0,
+            bytemuck::bytes_of(&shadow_from_world.to_cols_array_2d()),
+        );
+        let output = OutputUniform {
+            exposure: settings.exposure_stops.exp2(),
+            tone_mapping: match settings.tone_mapping {
+                ToneMapping::None => 0,
+                ToneMapping::Neutral => 1,
+            },
+            // A target with an sRGB format encodes for the display itself.
+            encode_srgb: u32::from(self.output_format.remove_srgb_suffix() == self.output_format),
+            pad: 0,
+        };
+        self.queue
+            .write_buffer(&self.output_buffer, 0, bytemuck::bytes_of(&output));
+
+        let targets = self.targets.as_ref().expect("targets were just made");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("corrode frame"),
+            });
+
+        if shadow.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("corrode shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            for draw in &scene.draws {
+                pass.set_bind_group(1, &scene.objects, &[draw.object_offset]);
+                pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            }
+        }
+
+        {
+            // Opaque things first in any order, then see-through things from
+            // the farthest to the nearest.
+            let mut order: Vec<&Draw> = scene.draws.iter().collect();
+            let distance = |draw: &Draw| draw.center.distance_squared(view.position);
+            order.sort_by(|a, b| {
+                a.pipeline.blend.cmp(&b.pipeline.blend).then_with(|| {
+                    if a.pipeline.blend {
+                        distance(b).total_cmp(&distance(a))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+            });
+
+            let [r, g, b] = scene.environment.background.map(f64::from);
+            let (color_view, resolve_target) = match &targets.color {
+                Some(color) => (color, Some(&targets.resolved)),
+                None => (&targets.resolved, None),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("corrode scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        // Reversed depth: 0 is infinitely far away.
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            for draw in order {
+                pass.set_pipeline(&self.surface_pipelines[draw.pipeline.index()]);
+                pass.set_bind_group(1, &scene.materials[draw.material], &[]);
+                pass.set_bind_group(2, &scene.objects, &[draw.object_offset]);
+                pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            }
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("corrode output"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.output_pipeline);
+            pass.set_bind_group(0, &targets.output_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Render the scene to a picture in memory.
+    ///
+    /// The renderer must have been made with the `Rgba8UnormSrgb` format.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_frame(
+        &mut self,
+        scene: &SceneGpu,
+        view: &View,
+        settings: &RenderSettings,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RenderError> {
+        const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+        if self.output_format != FORMAT {
+            return Err(RenderError::WrongOutputFormat(self.output_format));
+        }
+        if width == 0 || height == 0 {
+            return Err(RenderError::Empty);
+        }
+        if width > self.max_size || height > self.max_size {
+            return Err(RenderError::TooLarge {
+                width,
+                height,
+                max: self.max_size,
+            });
+        }
+
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("corrode picture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.render(
+            scene,
+            view,
+            settings,
+            &texture.create_view(&Default::default()),
+            width,
+            height,
+        );
+
+        // Rows in the copy must start on a multiple of 256 bytes.
+        let row = width * 4;
+        let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corrode picture"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("corrode picture"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|error| RenderError::Readback(error.to_string()))?
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
+
+        let mapped = buffer
+            .get_mapped_range(..)
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
+        let mut rgba = Vec::with_capacity(row as usize * height as usize);
+        for line in mapped.chunks_exact(padded_row as usize) {
+            rgba.extend_from_slice(&line[..row as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+
+        Ok(Frame {
+            width,
+            height,
+            rgba,
+        })
+    }
+}

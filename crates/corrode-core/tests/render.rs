@@ -1,0 +1,463 @@
+//! Renders small scenes on the real graphics device and checks the pixels,
+//! both against hand-calculated values and against stored pictures.
+//!
+//! These tests need a graphics adapter. Without one they are skipped with a
+//! note, unless `CORRODE_REQUIRE_GPU` is set, in which case they fail.
+//! Set `CORRODE_UPDATE_GOLDEN=1` to rewrite the stored pictures.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::f32::consts::PI;
+use std::path::PathBuf;
+
+use corrode_core::frame::Frame;
+use corrode_core::glam::Vec3;
+use corrode_core::gpu::{self, Gpu};
+use corrode_core::render::{RenderSettings, Renderer, ToneMapping};
+use corrode_core::scene::{
+    Camera, Environment, Image, Light, LightKind, Material, Projection, Scene, Texture, Transform,
+    Wrap,
+};
+use corrode_core::shapes;
+use corrode_core::wgpu;
+
+fn open_gpu() -> Option<Gpu> {
+    let instance = gpu::instance(None);
+    match pollster::block_on(Gpu::new(&instance, None)) {
+        Ok(gpu) => Some(gpu),
+        Err(error) if std::env::var_os("CORRODE_REQUIRE_GPU").is_some() => {
+            panic!("CORRODE_REQUIRE_GPU is set but no device could be opened: {error}")
+        }
+        Err(error) => {
+            eprintln!("skipped: {error}");
+            None
+        }
+    }
+}
+
+fn render(gpu: &Gpu, scene: &Scene, settings: RenderSettings, width: u32, height: u32) -> Frame {
+    let mut renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let uploaded = renderer.upload(scene);
+    let view = scene
+        .view_from(scene.camera_nodes()[0])
+        .expect("the scene has a camera");
+    renderer
+        .render_frame(&uploaded, &view, &settings, width, height)
+        .expect("rendering succeeds")
+}
+
+/// No tone curve, so pixel values can be compared with calculations.
+fn measured() -> RenderSettings {
+    RenderSettings {
+        tone_mapping: ToneMapping::None,
+        ..RenderSettings::default()
+    }
+}
+
+fn srgb(linear: f32) -> f32 {
+    let encoded = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    encoded.clamp(0.0, 1.0) * 255.0
+}
+
+/// A four-metre square of matte floor seen from straight above by a camera
+/// with no perspective, in a scene with no surrounding light. The picture
+/// spans four metres each way, with +X to the right and -Z at the top.
+fn floor_scene(material: Material) -> Scene {
+    let mut scene = Scene {
+        environment: Environment::BLACK,
+        ..Scene::default()
+    };
+    let material = scene.add_material(material);
+    scene.add_mesh(
+        shapes::plane(4.0, 4.0).with_material(material),
+        Transform::IDENTITY,
+    );
+    scene.add_camera(
+        Camera {
+            name: None,
+            projection: Projection::Orthographic {
+                ymag: 2.0,
+                znear: 0.1,
+                zfar: 20.0,
+            },
+        },
+        Transform::looking_at(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO, Vec3::NEG_Z),
+    );
+    scene
+}
+
+fn matte(albedo: f32) -> Material {
+    Material {
+        base_color: [albedo, albedo, albedo, 1.0],
+        metallic: 0.0,
+        roughness: 1.0,
+        ..Material::default()
+    }
+}
+
+/// What a matte, fully rough surface of the given albedo sends straight back
+/// when lit head-on with `illuminance` lux and seen head-on.
+///
+/// With the light, the view and the surface normal all aligned, the surface
+/// reflects 4% as a mirror would (spread by the roughness to 0.01 of the
+/// illuminance over pi) and passes the other 96% to the matte layer.
+fn head_on(albedo: f32, illuminance: f32) -> f32 {
+    (0.96 * albedo + 0.01) * illuminance / PI
+}
+
+fn sun(illuminance: f32) -> Light {
+    Light {
+        name: None,
+        color: [1.0; 3],
+        intensity: illuminance,
+        kind: LightKind::Directional,
+    }
+}
+
+fn straight_down() -> Transform {
+    Transform::looking_at(Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO, Vec3::NEG_Z)
+}
+
+fn assert_grey(pixel: [u8; 4], expected: f32, tolerance: f32, what: &str) {
+    for channel in &pixel[..3] {
+        assert!(
+            (f32::from(*channel) - expected).abs() <= tolerance,
+            "{what}: expected about {expected:.1}, got {pixel:?}"
+        );
+    }
+    assert_eq!(pixel[3], 255, "{what}: the picture should be opaque");
+}
+
+#[test]
+fn directional_light_matches_the_calculation() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    scene.add_light(sun(PI), straight_down());
+
+    let frame = render(&gpu, &scene, measured(), 64, 64);
+    let expected = srgb(head_on(0.5, PI));
+    for (x, y) in [(32, 32), (5, 5), (58, 10), (10, 58)] {
+        assert_grey(frame.pixel(x, y), expected, 1.5, "directional light");
+    }
+}
+
+#[test]
+fn meshes_without_texture_coordinates_are_lit() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    // A mesh with no texture coordinates gets the same one at every corner.
+    // Some drivers mishandle that when sampling, which once left such meshes
+    // black.
+    for vertex in &mut scene.meshes[0].primitives[0].vertices {
+        vertex.uv = [0.0, 0.0];
+    }
+    scene.add_light(sun(PI), straight_down());
+    let frame = render(&gpu, &scene, measured(), 32, 32);
+    assert_grey(
+        frame.pixel(16, 16),
+        srgb(head_on(0.5, PI)),
+        1.5,
+        "no texture coordinates",
+    );
+}
+
+#[test]
+fn light_at_an_angle_falls_off_with_the_cosine() {
+    let Some(gpu) = open_gpu() else { return };
+    // Matte only, so the comparison is not disturbed by a highlight.
+    let mut scene = floor_scene(matte(0.5));
+    // Sixty degrees from straight down halves the light on the floor.
+    scene.add_light(
+        sun(PI),
+        Transform::looking_at(Vec3::new(3.0_f32.sqrt(), 1.0, 0.0), Vec3::ZERO, Vec3::Y),
+    );
+    let frame = render(&gpu, &scene, measured(), 64, 64);
+
+    let mut upright = floor_scene(matte(0.5));
+    upright.add_light(sun(PI * 0.5), straight_down());
+    let reference = render(&gpu, &upright, measured(), 64, 64);
+
+    // The matte layers match; the small mirror-like part differs with angle,
+    // so allow a little more room.
+    let angled = f32::from(frame.pixel(32, 32)[0]);
+    let straight = f32::from(reference.pixel(32, 32)[0]);
+    assert!((angled - straight).abs() < 6.0, "{angled} vs {straight}");
+}
+
+#[test]
+fn point_light_falls_off_with_the_square_of_distance() {
+    let Some(gpu) = open_gpu() else { return };
+    let expected = srgb(head_on(0.5, PI));
+    // Candela over distance squared gives lux: both of these put pi lux on
+    // the floor directly below the light.
+    for (height, candela) in [(1.0, PI), (2.0, PI * 4.0)] {
+        let mut scene = floor_scene(matte(0.5));
+        scene.add_light(
+            Light {
+                name: None,
+                color: [1.0; 3],
+                intensity: candela,
+                kind: LightKind::Point { range: None },
+            },
+            Transform::from_translation(Vec3::new(0.0, height, 0.0)),
+        );
+        let frame = render(&gpu, &scene, measured(), 65, 65);
+        assert_grey(frame.pixel(32, 32), expected, 2.0, "below a point light");
+        // Away from the light the floor is dimmer.
+        assert!(frame.pixel(2, 2)[0] < frame.pixel(32, 32)[0]);
+    }
+}
+
+#[test]
+fn spot_light_is_dark_outside_its_cone() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    scene.add_light(
+        Light {
+            name: None,
+            color: [1.0; 3],
+            intensity: PI * 4.0,
+            kind: LightKind::Spot {
+                range: None,
+                inner_cone: 0.2,
+                outer_cone: 0.3,
+            },
+        },
+        Transform::looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO, Vec3::NEG_Z),
+    );
+    let frame = render(&gpu, &scene, measured(), 65, 65);
+    assert_grey(
+        frame.pixel(32, 32),
+        srgb(head_on(0.5, PI)),
+        2.0,
+        "centre of a spot light",
+    );
+    // The cone reaches 2 * tan(0.3), about 0.62 metres, from the centre.
+    // The corner of the picture is far outside it.
+    assert_grey(frame.pixel(3, 3), 0.0, 0.5, "outside the cone");
+}
+
+#[test]
+fn each_stop_of_exposure_doubles_the_light() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    scene.add_light(sun(PI / 4.0), straight_down());
+    let settings = RenderSettings {
+        exposure_stops: 2.0,
+        ..measured()
+    };
+    let frame = render(&gpu, &scene, settings, 16, 16);
+    assert_grey(
+        frame.pixel(8, 8),
+        srgb(head_on(0.5, PI)),
+        1.5,
+        "two stops up",
+    );
+}
+
+#[test]
+fn surrounding_light_on_a_matte_floor() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    // The same light from every direction, and no lamps.
+    scene.environment = Environment {
+        sky: [0.4; 3],
+        ground: [0.4; 3],
+        background: [0.0; 3],
+    };
+    let frame = render(&gpu, &scene, measured(), 16, 16);
+    // In uniform light a matte surface returns its albedo times that light.
+    // The mirror-like part adds a few percent on top.
+    let value = f32::from(frame.pixel(8, 8)[0]);
+    let matte_only = srgb(0.96 * 0.5 * 0.4);
+    assert!(
+        value >= matte_only - 1.0 && value <= srgb(0.5 * 0.4 + 0.04 * 0.4) + 3.0,
+        "got {value}, matte part alone is {matte_only}"
+    );
+}
+
+#[test]
+fn a_sphere_casts_a_shadow_on_the_floor() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.5));
+    scene.add_mesh(
+        shapes::sphere(0.5, 32),
+        Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+    );
+    // Light travelling down and towards -X at 45 degrees throws the shadow
+    // of a sphere one metre up onto the floor one metre towards -X.
+    scene.add_light(
+        sun(PI),
+        Transform::looking_at(Vec3::new(1.0, 1.0, 0.0), Vec3::ZERO, Vec3::Y),
+    );
+
+    // 64 pixels across 4 metres: 16 pixels to the metre, origin at (32, 32).
+    let shadowed = (32 - 16, 32);
+    let lit = (32 + 16 + 8, 32);
+
+    let frame = render(&gpu, &scene, measured(), 64, 64);
+    assert_grey(
+        frame.pixel(shadowed.0, shadowed.1),
+        0.0,
+        1.0,
+        "in the shadow",
+    );
+    assert!(
+        frame.pixel(lit.0, lit.1)[0] > 100,
+        "{:?}",
+        frame.pixel(lit.0, lit.1)
+    );
+
+    let without = RenderSettings {
+        shadows: false,
+        ..measured()
+    };
+    let frame = render(&gpu, &scene, without, 64, 64);
+    assert!(frame.pixel(shadowed.0, shadowed.1)[0] > 100);
+}
+
+#[test]
+fn base_colour_textures_tint_the_surface() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(Material {
+        base_color_texture: Some(0),
+        ..matte(1.0)
+    });
+    // Left half red, right half blue.
+    scene.images.push(Image {
+        width: 2,
+        height: 1,
+        rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+    });
+    scene.textures.push(Texture {
+        image: 0,
+        wrap_u: Wrap::ClampToEdge,
+        wrap_v: Wrap::ClampToEdge,
+        smooth: false,
+    });
+    scene.add_light(sun(PI), straight_down());
+
+    let frame = render(&gpu, &scene, measured(), 64, 64);
+    let [r, g, b, _] = frame.pixel(8, 32);
+    assert!(
+        r > 240 && g < 40 && b < 40,
+        "left should be red: {r} {g} {b}"
+    );
+    let [r, g, b, _] = frame.pixel(56, 32);
+    assert!(
+        b > 240 && g < 40 && r < 40,
+        "right should be blue: {r} {g} {b}"
+    );
+}
+
+#[test]
+fn see_through_surfaces_blend_over_what_is_behind() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut scene = floor_scene(matte(0.0));
+    scene.environment.background = [0.0; 3];
+    // A half-transparent white sheet above a black floor.
+    let glass = scene.add_material(Material {
+        base_color: [1.0, 1.0, 1.0, 0.5],
+        alpha_mode: corrode_core::scene::AlphaMode::Blend,
+        ..matte(1.0)
+    });
+    scene.add_mesh(
+        shapes::plane(1.0, 1.0).with_material(glass),
+        Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+    );
+    scene.add_light(sun(PI), straight_down());
+
+    let settings = RenderSettings {
+        shadows: false,
+        ..measured()
+    };
+    let frame = render(&gpu, &scene, settings, 64, 64);
+    let floor = head_on(0.0, PI);
+    let sheet = head_on(1.0, PI);
+    assert_grey(
+        frame.pixel(32, 32),
+        srgb(sheet * 0.5 + floor * 0.5),
+        2.0,
+        "through the sheet",
+    );
+    assert_grey(frame.pixel(4, 4), srgb(floor), 1.5, "beside the sheet");
+}
+
+#[test]
+fn pictures_that_are_too_large_are_refused() {
+    let Some(gpu) = open_gpu() else { return };
+    let scene = Scene::demo();
+    let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let uploaded = renderer.upload(&scene);
+    let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+    let too_large = renderer.max_size() + 1;
+    let error = renderer
+        .render_frame(&uploaded, &view, &RenderSettings::default(), too_large, 8)
+        .unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+    assert!(
+        renderer
+            .render_frame(&uploaded, &view, &RenderSettings::default(), 0, 8)
+            .is_err()
+    );
+}
+
+/// Compare a frame with a stored picture, allowing for the small differences
+/// between graphics drivers.
+fn assert_matches_golden(frame: &Frame, name: &str) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(format!("{name}.png"));
+    if std::env::var_os("CORRODE_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, frame.to_png().unwrap()).unwrap();
+        eprintln!("wrote {}", path.display());
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "could not read {}: {error}. Run with CORRODE_UPDATE_GOLDEN=1 to create it.",
+            path.display()
+        )
+    });
+    let golden = Frame::from_png(&bytes).unwrap();
+    assert_eq!(
+        (golden.width, golden.height),
+        (frame.width, frame.height),
+        "{name}: size changed"
+    );
+
+    let mut total = 0u64;
+    let mut far_off = 0usize;
+    for (ours, theirs) in frame.rgba.iter().zip(&golden.rgba) {
+        let difference = ours.abs_diff(*theirs);
+        total += u64::from(difference);
+        if difference > 24 {
+            far_off += 1;
+        }
+    }
+    let mean = total as f64 / frame.rgba.len() as f64;
+    let far_off = far_off as f64 / frame.rgba.len() as f64;
+    if mean > 1.0 || far_off > 0.01 {
+        let actual =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("corrode-{name}-actual.png"));
+        std::fs::write(&actual, frame.to_png().unwrap()).unwrap();
+        panic!(
+            "{name} differs from the stored picture: mean difference {mean:.2} of 255, \
+             {:.2}% of values far off. The new render is at {}.",
+            far_off * 100.0,
+            actual.display()
+        );
+    }
+}
+
+#[test]
+fn demo_scene_matches_the_stored_picture() {
+    let Some(gpu) = open_gpu() else { return };
+    let scene = Scene::demo();
+    let frame = render(&gpu, &scene, RenderSettings::default(), 320, 180);
+    assert_matches_golden(&frame, "demo");
+}

@@ -1,12 +1,17 @@
 //! `corrode`: the command-line front end for Corrode 3D.
 //!
 //! Every command can print JSON with `--json`, so that agents can read the
-//! result without parsing prose.
+//! result without parsing prose. On failure the JSON is an object with a
+//! single `error` field and the exit code is 1.
 
+mod doctor;
+mod inspect;
+mod render;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use corrode_core::gpu::{self, AdapterSummary};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -30,6 +35,62 @@ enum Command {
     Info,
     /// Check that this machine can render, and list its graphics adapters.
     Doctor,
+    /// Describe what a glTF file holds, without rendering it.
+    Inspect {
+        /// A .gltf or .glb file.
+        input: PathBuf,
+    },
+    /// Render a still picture of a glTF file.
+    Render(RenderArgs),
+}
+
+#[derive(clap::Args)]
+struct RenderArgs {
+    /// A .gltf or .glb file.
+    #[arg(required_unless_present = "demo")]
+    input: Option<PathBuf>,
+
+    /// Render the small built-in scene instead of a file.
+    #[arg(long, conflicts_with = "input")]
+    demo: bool,
+
+    /// Where to write the picture, as a PNG file.
+    #[arg(short, long)]
+    output: PathBuf,
+
+    /// Width of the picture in pixels.
+    #[arg(long, default_value_t = 1920, value_parser = clap::value_parser!(u32).range(1..))]
+    width: u32,
+
+    /// Height of the picture in pixels.
+    #[arg(long, default_value_t = 1080, value_parser = clap::value_parser!(u32).range(1..))]
+    height: u32,
+
+    /// Camera to look through: its name, or its position in the list that
+    /// `inspect` prints, counting from 0. Defaults to the first camera in
+    /// the file, or a view of the whole scene if it has none.
+    #[arg(long)]
+    camera: Option<String>,
+
+    /// Brightness adjustment in stops. Each stop doubles the light.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    exposure: f32,
+
+    /// How bright light is fitted into the picture.
+    #[arg(long, value_enum, default_value_t = ToneMappingArg::Neutral)]
+    tone_mapping: ToneMappingArg,
+
+    /// Do not cast shadows.
+    #[arg(long)]
+    no_shadows: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ToneMappingArg {
+    /// Colours stay true to their materials; highlights roll off to white.
+    Neutral,
+    /// No curve; anything brighter than white is clipped.
+    None,
 }
 
 #[derive(Serialize)]
@@ -40,65 +101,23 @@ struct Info {
 }
 
 #[derive(Serialize)]
-struct Adapter {
-    name: String,
-    backend: String,
-    device_type: String,
-    driver: String,
-    driver_info: String,
+struct Failure {
+    error: String,
 }
 
-impl From<AdapterSummary> for Adapter {
-    fn from(summary: AdapterSummary) -> Self {
-        Self {
-            name: summary.name,
-            backend: summary.backend,
-            device_type: summary.device_type,
-            driver: summary.driver,
-            driver_info: summary.driver_info,
-        }
+/// What a command produced: something to print, in either form.
+trait Report: Serialize {
+    fn print_text(&self);
+
+    /// Whether the command did what was asked.
+    fn succeeded(&self) -> bool {
+        true
     }
 }
 
-#[derive(Serialize)]
-struct Doctor {
-    /// True when a device could be opened for headless rendering.
-    can_render: bool,
-    /// The adapter headless rendering would use.
-    selected: Option<Adapter>,
-    /// Every adapter found on this machine.
-    adapters: Vec<Adapter>,
-    /// Why no device could be opened, when `can_render` is false.
-    error: Option<String>,
-}
-
-fn info() -> Info {
-    Info {
-        version: corrode_core::VERSION,
-        os: std::env::consts::OS,
-        arch: std::env::consts::ARCH,
-    }
-}
-
-fn doctor() -> Doctor {
-    let instance = gpu::instance(None);
-    let adapters = pollster::block_on(gpu::adapters(&instance))
-        .into_iter()
-        .map(Adapter::from)
-        .collect();
-    match pollster::block_on(gpu::Gpu::new(&instance, None)) {
-        Ok(device) => Doctor {
-            can_render: true,
-            selected: Some(device.summary().into()),
-            adapters,
-            error: None,
-        },
-        Err(error) => Doctor {
-            can_render: false,
-            selected: None,
-            adapters,
-            error: Some(error.to_string()),
-        },
+impl Report for Info {
+    fn print_text(&self) {
+        println!("corrode {} ({} {})", self.version, self.os, self.arch);
     }
 }
 
@@ -107,49 +126,45 @@ fn print_json(value: &impl Serialize) {
     println!("{text}");
 }
 
-fn describe(adapter: &Adapter) -> String {
-    format!(
-        "{} ({}, {})",
-        adapter.name, adapter.backend, adapter.device_type
-    )
-}
-
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Info => {
-            let info = info();
-            if cli.json {
-                print_json(&info);
-            } else {
-                println!("corrode {} ({} {})", info.version, info.os, info.arch);
-            }
-            ExitCode::SUCCESS
-        }
-        Command::Doctor => {
-            let report = doctor();
-            if cli.json {
+fn finish(json: bool, result: Result<impl Report, String>) -> ExitCode {
+    match result {
+        Ok(report) => {
+            if json {
                 print_json(&report);
             } else {
-                match (&report.selected, &report.error) {
-                    (Some(adapter), _) => println!("Can render with {}.", describe(adapter)),
-                    (None, Some(error)) => println!("Cannot render: {error}."),
-                    (None, None) => println!("Cannot render."),
-                }
-                if report.adapters.is_empty() {
-                    println!("No graphics adapters were found.");
-                } else {
-                    println!("Adapters found:");
-                    for adapter in &report.adapters {
-                        println!("  {}", describe(adapter));
-                    }
-                }
+                report.print_text();
             }
-            if report.can_render {
+            if report.succeeded() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
+        Err(error) => {
+            if json {
+                print_json(&Failure { error });
+            } else {
+                eprintln!("corrode: {error}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json = cli.json;
+    match cli.command {
+        Command::Info => finish(
+            json,
+            Ok(Info {
+                version: corrode_core::VERSION,
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+            }),
+        ),
+        Command::Doctor => finish(json, Ok(doctor::run())),
+        Command::Inspect { input } => finish(json, inspect::run(&input)),
+        Command::Render(args) => finish(json, render::run(&args)),
     }
 }
