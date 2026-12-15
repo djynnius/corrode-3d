@@ -52,29 +52,55 @@ pub fn wanted(args: &ReferenceArgs, output: &Path) -> Result<bool, String> {
                 .into(),
         );
     }
+    if args.light_passes && !is_exr(output) {
+        return Err(
+            "--light-passes are stored in an EXR file: give an output ending in .exr".into(),
+        );
+    }
     if args.passes && !is_exr(output) {
         return Err("--passes are stored in an EXR file: give an output ending in .exr".into());
     }
     Ok(reference)
 }
 
+/// A light's name as part of a channel name: letters, digits, dashes and
+/// underscores only, since dots divide layers.
+fn layer_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|letter| {
+            if letter.is_ascii_alphanumeric() || letter == '-' || letter == '_' {
+                letter
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() {
+        "light".into()
+    } else {
+        name
+    }
+}
+
 /// Trace a picture and write it.
 ///
 /// `steps` are moments across the time the shutter is open, each a scene
 /// from `scenes` and where the camera is. Samples are shared among them.
+/// `later` is the scene and the camera one frame on, for motion vectors.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     gpu: &Gpu,
     renderer: &Renderer,
     scenes: &[Scene],
     steps: &[(usize, View)],
+    later: Option<(&Scene, &View)>,
     args: &ReferenceArgs,
     settings: &RenderSettings,
     (width, height): (u32, u32),
     output: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<ReferenceUsed, String> {
-    let started = Instant::now();
     if !Tracer::supported(gpu) {
         return Err(
             "this graphics device cannot render to floating-point pictures, which the reference renderer needs. Run `corrode doctor` to see what this machine offers."
@@ -105,28 +131,35 @@ pub fn render(
         seed: args.seed,
         max_bounces: args.bounces,
     };
-    let mut picture = tracer
-        .begin(width, height)
-        .map_err(|error| error.to_string())?;
     let steps = &steps[..steps.len().min(args.samples as usize)];
-    'samples: for round in 0..args.samples.div_ceil(steps.len() as u32) {
-        for (scene, view) in steps {
-            if picture.samples() == args.samples {
-                break 'samples;
+    // A picture of the scenes as given, or as `lit` relights them.
+    let expose = |lit: &dyn Fn(&TraceScene) -> TraceScene| -> Result<_, String> {
+        let started = Instant::now();
+        let scenes: Vec<TraceScene> = uploaded.iter().map(lit).collect();
+        let mut picture = tracer
+            .begin(width, height)
+            .map_err(|error| error.to_string())?;
+        'samples: for round in 0..args.samples.div_ceil(steps.len() as u32) {
+            for (scene, view) in steps {
+                if picture.samples() == args.samples {
+                    break 'samples;
+                }
+                tracer.advance(&mut picture, &scenes[*scene], view, &trace_settings, 1);
             }
-            tracer.advance(&mut picture, &uploaded[*scene], view, &trace_settings, 1);
-        }
-        // Check the clock between whole rounds, so that every moment of
-        // the shutter has had the same number of samples.
-        if let Some(limit) = args.max_seconds
-            && (round % 4 == 3 || steps.len() > 1)
-        {
-            tracer.finish().map_err(|error| error.to_string())?;
-            if started.elapsed().as_secs_f64() >= limit {
-                break;
+            // Check the clock between whole rounds, so that every moment
+            // of the shutter has had the same number of samples.
+            if let Some(limit) = args.max_seconds
+                && (round % 4 == 3 || steps.len() > 1)
+            {
+                tracer.finish().map_err(|error| error.to_string())?;
+                if started.elapsed().as_secs_f64() >= limit {
+                    break;
+                }
             }
         }
-    }
+        Ok(picture)
+    };
+    let picture = expose(&|scene| scene.clone())?;
     if picture.samples() < args.samples {
         warnings.push(format!(
             "time ran out after {} of {} samples; the picture is noisier than asked for",
@@ -172,6 +205,32 @@ pub fn render(
             channel("G", colour_precision, &light, 1, exposure),
             channel("B", colour_precision, &light, 2, exposure),
         ];
+        if args.light_passes {
+            // Each light on its own, then everything that is not a light.
+            let names = uploaded[steps[0].0].light_names().to_vec();
+            let mut taken: Vec<String> = Vec::new();
+            for light in (0..names.len()).map(Some).chain([None]) {
+                let mut name = match light {
+                    Some(index) => layer_name(&names[index]),
+                    None => "surroundings".to_owned(),
+                };
+                while taken.contains(&name) {
+                    name.push('_');
+                }
+                let alone = expose(&|scene| scene.lit_only_by(light))?;
+                let values = tracer.read(&alone).map_err(|error| error.to_string())?;
+                for (letter, offset) in [("R", 0), ("G", 1), ("B", 2)] {
+                    channels.push(channel(
+                        &format!("light.{name}.{letter}"),
+                        colour_precision,
+                        &values,
+                        offset,
+                        exposure,
+                    ));
+                }
+                taken.push(name);
+            }
+        }
         if args.passes {
             // What the camera sees at the first moment of the shutter.
             let (scene, view) = &steps[0];
@@ -193,6 +252,24 @@ pub fn render(
                 channel("id.object", Precision::Float, &ids, 0, 1.0),
                 channel("id.material", Precision::Float, &ids, 1, 1.0),
             ]);
+            if let Some(later) = later {
+                // How far each pixel's surface moves by the next frame, in
+                // pixels: across to the right, and down.
+                let moved = corrode_core::motion::vectors(
+                    &geometry,
+                    &ids,
+                    (width, height),
+                    (&scenes[*scene], view),
+                    later,
+                );
+                for (name, offset) in [("motion.X", 0), ("motion.Y", 1)] {
+                    channels.push(Channel {
+                        name: name.into(),
+                        precision: Precision::Float,
+                        samples: moved.iter().skip(offset).step_by(2).copied().collect(),
+                    });
+                }
+            }
             let mut depth = channel("Z", Precision::Float, &geometry, 3, 1.0);
             for (depth, object) in depth.samples.iter_mut().zip(ids.iter().step_by(4)) {
                 if *object < 0.0 {

@@ -115,8 +115,11 @@ pub struct TraceStats {
 }
 
 /// A scene laid out for tracing.
+#[derive(Clone)]
 pub struct TraceScene {
     bind_group: wgpu::BindGroup,
+    /// The names of the scene's lights, in the order the shader has them.
+    light_names: Vec<String>,
     /// Everything the shader is told about the scene; the camera and the
     /// sample are filled in for each pass.
     uniform: TraceUniform,
@@ -126,6 +129,32 @@ pub struct TraceScene {
 impl TraceScene {
     pub fn stats(&self) -> TraceStats {
         self.stats
+    }
+
+    /// The names of the scene's lights. One with no name is called by
+    /// its number.
+    pub fn light_names(&self) -> &[String] {
+        &self.light_names
+    }
+
+    /// The same scene lit by one of its lights alone; or, with `None`, by
+    /// everything that is not one of its lights: its surroundings and its
+    /// glowing surfaces, with the background the camera sees. Pictures
+    /// of each, added together, make the picture of the whole.
+    pub fn lit_only_by(&self, light: Option<usize>) -> Self {
+        let mut scene = self.clone();
+        for (index, other) in scene.uniform.lights.iter_mut().enumerate() {
+            if light != Some(index) {
+                other.color = [0.0; 3];
+            }
+        }
+        if light.is_some() {
+            let uniform = &mut scene.uniform;
+            (uniform.sky, uniform.ground, uniform.background) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+            uniform.sky_map[0] = 0.0;
+            uniform.sky_size[2] = 0.0;
+        }
+        scene
     }
 }
 
@@ -706,8 +735,17 @@ impl Tracer {
         });
 
         let environment = scene.environment;
+        let light_names = scene
+            .nodes
+            .iter()
+            .filter_map(|node| scene.lights.get(node.light?))
+            .take(MAX_LIGHTS)
+            .enumerate()
+            .map(|(index, light)| light.name.clone().unwrap_or(format!("light {index}")))
+            .collect();
         Ok(TraceScene {
             bind_group,
+            light_names,
             uniform: TraceUniform {
                 light_count: packed.lights.len() as u32,
                 sky: color::acescg_from_rec709(environment.sky),
@@ -721,8 +759,8 @@ impl Tracer {
                         f32::from(u8::from(sky.backdrop)),
                     ]
                 }),
-                sky_size: sky.map_or([1.0, 1.0, 0.0, 0.0], |sky| {
-                    [sky.width as f32, sky.height as f32, 0.0, 0.0]
+                sky_size: sky.map_or([1.0, 1.0, 1.0, 0.0], |sky| {
+                    [sky.width as f32, sky.height as f32, 1.0, 0.0]
                 }),
                 node_count: bvh.nodes.len() as u32,
                 emitter_count: emitters.len() as u32,

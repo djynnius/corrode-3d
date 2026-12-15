@@ -253,7 +253,12 @@ const TOOLS: &[Tool] = &[
             may(
                 "passes",
                 Kind::Flag,
-                "With an .exr output: also store depth, normals, base colour and object and material numbers.",
+                "With an .exr output: also store depth, normals, base colour and object and material numbers, and for a shot how far each pixel moves by the next frame (motion.X, motion.Y, in pixels).",
+            ),
+            may(
+                "light_passes",
+                Kind::Flag,
+                "With an .exr output: also store the picture each light makes on its own (light.NAME.R/G/B) and one for the surroundings. Each takes as long as the picture.",
             ),
             EXPOSURE,
             ENCODING,
@@ -650,7 +655,12 @@ const TOOLS: &[Tool] = &[
             may(
                 "passes",
                 Kind::Flag,
-                "With an .exr output: also store depth, normals, base colour and object and material numbers.",
+                "With an .exr output: also store depth, normals, base colour and object and material numbers, and for a shot how far each pixel moves by the next frame (motion.X, motion.Y, in pixels).",
+            ),
+            may(
+                "light_passes",
+                Kind::Flag,
+                "With an .exr output: also store the picture each light makes on its own (light.NAME.R/G/B) and one for the surroundings. Each takes as long as the picture.",
             ),
             may(
                 "hdri",

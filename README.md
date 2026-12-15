@@ -4,7 +4,7 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 8, directing.** Corrode takes a project file that
+**Status: milestone 9, light and colour.** Corrode takes a project file that
 describes sets and shots in film terms ("medium close-up of MARA over JOE's
 shoulder, push in 40 cm"), works out exact cameras, answers questions about
 each shot without rendering it, and renders stills and an animatic. It
@@ -201,6 +201,48 @@ corrode sun --latitude 34.05 --longitude=-118.25 \
   arm, a move too fast, a camera that passes through something on the way,
   or sticks standing where a table is. A handheld camera is given a small,
   repeatable unsteadiness.
+
+### Panoramas, named lamps and the colour pipeline
+
+```sh
+corrode fixtures                                   # the lamps known by name
+corrode shot film.json 1B -o 1B.png --encoding logc3 --lut show.cube
+corrode shot film.json 1B -o 1B.exr --renderer reference --passes --light-passes
+corrode render room.glb -o room.png --hdri studio.hdr --hdri-turn 90
+```
+
+- **HDRI lighting.** A set's `surroundings` may have an `hdri`: a Radiance
+  `.hdr` panorama (`file`), twice as wide as high with the horizon along
+  its middle and its middle facing -Z, with `turn_deg` to turn it,
+  `strength` to scale it or `lux` to scale it so that level ground in the
+  open gets that many lux, and `backdrop` to say whether the camera sees
+  it. It lights the set in place of the sky and ground. The reference
+  renderer picks directions for their brightness, so a sun or a soft box
+  in the panorama throws shadows; the preview lights by its smooth part
+  and draws it behind the set; the light meter reads it. `render --hdri`
+  does the same for a glTF file.
+- **Fixtures.** A light may name a `fixture` from `corrode fixtures`
+  (`fresnel-1k`, `hmi-1200`, `led-panel-1x1`, `bulb-60` and others) in
+  place of a `type`: it gives the type, the output, the spread and the
+  colour. `cone_deg` spots or floods it (a narrower beam is stronger),
+  `kelvin` gels it, `candela` or `lumens` override its output, and `dim`
+  (0 to 1) turns it down. The figures are typical for each class of lamp,
+  not any maker's.
+- **Log encodings.** `--encoding` (or the project's `look.encoding`)
+  writes pictures as a camera would record them, with no tone curve:
+  `acescct`, `logc3` (ARRI LogC3 at EI 800 on Wide Gamut 3), `logc4`,
+  `slog3` (on S-Gamut3.Cine) or `log3g10` (on REDWideGamutRGB). A grey
+  card lands on each maker's published value.
+- **Show LUTs.** `--lut` (or `look.lut`) puts every picture through a 3D
+  `.cube` table after its encoding, in the CLI and the viewer: log
+  encoding plus the show's LUT gives the picture the monitor on set would
+  show.
+- **Light and motion passes.** With the reference renderer and an `.exr`
+  output, `--light-passes` adds the picture each light makes on its own
+  (`light.NAME.R/G/B`) and one for the surroundings and glowing surfaces
+  (`light.surroundings`); together they add up to the picture. `--passes`
+  on a shot adds `motion.X` and `motion.Y`: how far each pixel's surface
+  moves by the next frame, in pixels, to the right and down.
 
 ### Matching a photograph, plans and shot sheets
 
@@ -419,7 +461,7 @@ references shown in the viewer, opening a file from inside the viewer,
 named camera models (give the sensor size
 instead), focus breathing and lens distortion (anamorphic lenses included:
 no barrel distortion, flares or breathing), HDR (PQ) and P3 displays, auto-exposure, animation and
-skinning (files show their rest pose), image-based lighting, shadows from
+skinning (files show their rest pose), shadows from
 point and spot lights in the preview, and any glTF extension beyond
 `KHR_lights_punctual` and `KHR_materials_emissive_strength`.
 
@@ -457,6 +499,21 @@ the camera, not the whole machine: a dolly's track is straight and level,
 a crane is an arm of one length from a pivot, and things on the set are
 checked where they are at the start of the shot. The camera match assumes
 square pixels and a lens with no distortion, centred on the picture.
+
+Known limits of light and colour: a panorama must be a Radiance `.hdr`
+file (not EXR), is kept no wider than 2048 pixels, and can be turned but
+not tipped. The preview lights from nine harmonics of it: no shadows from
+it, sharp reflections of it are blurred, and a strong sun in it can leave
+the far side of things a little too dark; the reference renderer has none
+of these. Its backdrop is not blurred by depth of field. Fixtures are
+points of light with typical figures: soft lamps do not yet throw soft
+shadows. Log encodings are the published curves and primaries with no
+camera noise or highlight clipping. Show LUTs are 3D tables only (no 1D
+or shaper tables), blended between eight entries rather than four, and
+motion-blurred previews average pictures after the LUT. Motion vectors
+take each thing to move in one piece with its place on the set, so a
+walking figure's limbs are not followed, and are for the first moment of
+the shutter. Light passes cost a whole render each.
 
 Known limits of the reference renderer: there is no denoiser, so bright
 reflections off metal onto other surfaces stay grainy for a long time;

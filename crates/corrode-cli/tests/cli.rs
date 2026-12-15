@@ -757,6 +757,67 @@ fn traces_a_shot_with_and_without_motion_blur() {
     assert_eq!((still.width, still.height), (blurred.width, blurred.height));
     assert!(still.rgba != blurred.rgba);
 
+    // As an EXR it can hold each light's own picture and, with the other
+    // passes, how far each pixel moves by the next frame.
+    let layered = folder.join("layered.exr");
+    let output = corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "1A",
+        "--frame",
+        "30",
+        "-o",
+        layered.to_str().unwrap(),
+        "--height",
+        "54",
+        "--renderer",
+        "reference",
+        "--samples",
+        "4",
+        "--passes",
+        "--light-passes",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    let channels: Vec<&str> = report["picture"]["reference"]["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|channel| channel.as_str().unwrap())
+        .collect();
+    for wanted in [
+        "R",
+        "Z",
+        "motion.X",
+        "motion.Y",
+        "light.key.R",
+        "light.pendant.G",
+        "light.window.B",
+        "light.surroundings.R",
+    ] {
+        assert!(
+            channels.contains(&wanted),
+            "{wanted} is not in {channels:?}"
+        );
+    }
+    // Three colours, the nine passes, two of motion, and four lights' worth.
+    assert_eq!(channels.len(), 3 + 9 + 2 + 4 * 3);
+    let refused = corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "1A",
+        "-o",
+        folder.join("no.png").to_str().unwrap(),
+        "--renderer",
+        "reference",
+        "--light-passes",
+    ]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--light-passes are stored in an EXR")
+    );
+
     // Out of time: what there is so far is kept, and the report says so.
     let (report, _) = trace("hurried.png", "100000", &["--max-seconds", "0.001"]);
     let reference = &report["picture"]["reference"];

@@ -16,6 +16,7 @@ pub mod gltf_import;
 pub mod gpu;
 pub mod grade;
 pub mod ies;
+pub mod motion;
 pub mod render;
 pub mod scene;
 pub mod shapes;

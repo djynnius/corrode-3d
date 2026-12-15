@@ -419,6 +419,7 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
             &renderer,
             std::slice::from_ref(&scene),
             &[(0, view)],
+            None,
             &args.reference,
             &settings,
             (args.width, args.height),

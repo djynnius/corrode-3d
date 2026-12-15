@@ -69,7 +69,8 @@ struct Trace {
     // The panorama that lights the scene. x: 1 when there is one; y: how
     // far it is turned; z: its strength; w: 1 when the camera sees it.
     sky_map: vec4<f32>,
-    // Its width and height in pixels.
+    // Its width and height in pixels; and in z, what the light of
+    // glowing surfaces is multiplied by: 1, or 0 to leave them dark.
     sky_size: vec4<f32>,
     // Up to four measured light profiles, 64 steps each.
     profiles: array<vec4<f32>, 64>,
@@ -308,7 +309,7 @@ fn surface_at(hit: Hit, origin: vec3<f32>, direction: vec3<f32>) -> Surface {
     if (layers.w >= 0.0) {
         emission *= srgb_decode(image(layers.w, uv).rgb);
     }
-    out.emission = trace.working_from_rec709 * emission;
+    out.emission = trace.working_from_rec709 * emission * trace.sky_size.z;
 
     if (layers.z >= 0.0) {
         // The directions texture coordinates grow in across the triangle,
@@ -473,7 +474,7 @@ fn emission_at(triangle: u32, u: f32, v: f32) -> vec3<f32> {
         let uv = uv01.xy * (1.0 - u - v) + uv01.zw * u + uv2 * v;
         emission *= srgb_decode(image(layer, uv).rgb);
     }
-    return trace.working_from_rec709 * emission;
+    return trace.working_from_rec709 * emission * trace.sky_size.z;
 }
 
 // `alone` says that the path ends here, so that glowing surfaces can only be

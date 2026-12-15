@@ -589,12 +589,20 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
                     let state = camera.at(&project, entry.shot, stage, time);
                     steps.push((scenes.len() - 1, state.view(&gate)));
                 }
+                // The set and the camera one frame on, for motion vectors.
+                let later = (args.reference.passes).then(|| {
+                    let next = f64::from(args.frame) + 1.0;
+                    stage.pose(entry.shot, next);
+                    let view = camera.at(&project, entry.shot, stage, next).view(&gate);
+                    (stage.scene.clone(), view)
+                });
                 stage.pose(entry.shot, f64::from(args.frame));
                 Some(reference::render(
                     &studio.gpu,
                     &studio.renderer,
                     &scenes,
                     &steps,
+                    later.as_ref().map(|(scene, view)| (scene, view)),
                     &args.reference,
                     &settings,
                     (width, height),

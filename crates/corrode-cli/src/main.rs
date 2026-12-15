@@ -479,9 +479,16 @@ struct ReferenceArgs {
     max_seconds: Option<f64>,
 
     /// With an .exr output, also store depth, normals, base colour and
-    /// object and material numbers.
+    /// object and material numbers; and for a shot, how far each pixel
+    /// moves by the next frame.
     #[arg(long, help_heading = "Reference renderer")]
     passes: bool,
+
+    /// With an .exr output, also store the picture each light makes on
+    /// its own, and one for the surroundings and glowing surfaces. Each
+    /// takes as long as the picture itself.
+    #[arg(long, help_heading = "Reference renderer")]
+    light_passes: bool,
 
     /// Bits for each colour value in an .exr output.
     #[arg(long, value_enum, default_value_t = ExrBitsArg::Half, help_heading = "Reference renderer")]

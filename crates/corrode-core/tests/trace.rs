@@ -595,6 +595,71 @@ fn the_preview_lights_from_a_panorama_much_as_the_reference_does() {
 }
 
 #[test]
+fn pictures_by_each_light_alone_add_up_to_the_whole() {
+    let Some(gpu) = open_gpu() else { return };
+    // A floor under a sun, a lamp off to one side, a glowing panel and a
+    // soft sky.
+    let mut scene = floor_scene(matte(0.5));
+    scene.environment = Environment {
+        sky: [0.2; 3],
+        ground: [0.05; 3],
+        background: [0.1; 3],
+    };
+    scene.add_light(sun(1.0), straight_down());
+    scene.add_light(
+        Light {
+            profile: None,
+            name: Some("lamp".into()),
+            color: [1.0, 0.5, 0.25],
+            intensity: 4.0,
+            kind: LightKind::Point { range: None },
+        },
+        Transform::from_translation(Vec3::new(1.5, 1.0, 0.0)),
+    );
+    let glow = scene.add_material(Material {
+        emissive: [2.0; 3],
+        ..matte(0.0)
+    });
+    scene.add_mesh(
+        shapes::plane(0.5, 0.5).with_material(glow),
+        Transform::looking_at(
+            Vec3::new(-1.5, 0.5, 0.0),
+            Vec3::new(-1.5, 0.0, 0.0),
+            Vec3::Z,
+        ),
+    );
+
+    let tracer = Tracer::new(&gpu);
+    let uploaded = tracer.upload(&scene).unwrap();
+    assert_eq!(uploaded.light_names(), ["light 0", "lamp"]);
+    let view = camera_view(&scene);
+    let picture = |scene: &corrode_core::trace::TraceScene| {
+        let mut picture = tracer.begin(32, 32).unwrap();
+        tracer.advance(&mut picture, scene, &view, &TraceSettings::default(), 96);
+        tracer.read(&picture).unwrap()
+    };
+    let whole = picture(&uploaded);
+    let parts = [Some(0), Some(1), None].map(|light| picture(&uploaded.lit_only_by(light)));
+    let mean = |values: &[f32], channel: usize| {
+        values.iter().skip(channel).step_by(4).sum::<f32>() / (32.0 * 32.0)
+    };
+    for channel in 0..3 {
+        let sum: f32 = parts.iter().map(|part| mean(part, channel)).sum();
+        let all = mean(&whole, channel);
+        assert!(
+            (sum - all).abs() < all * 0.02,
+            "channel {channel}: {sum} against {all}"
+        );
+    }
+    // The sun's picture is grey, the lamp's warm, and each is its own.
+    let (sun_r, sun_b) = (mean(&parts[0], 0), mean(&parts[0], 2));
+    assert!((sun_r - sun_b).abs() < sun_r * 0.01 && sun_r > 0.1);
+    assert!(mean(&parts[1], 0) > mean(&parts[1], 2) * 2.0);
+    // Only the last sees the panel itself and the sky's light.
+    assert!(mean(&parts[2], 0) > 0.03);
+}
+
+#[test]
 fn the_same_seed_gives_the_same_picture() {
     let Some(gpu) = open_gpu() else { return };
     let mut scene = Scene::demo();
