@@ -117,6 +117,74 @@ impl<'a> Stages<'a> {
     }
 }
 
+/// Reasons the named shots cannot be filmed as described, each headed
+/// by its shot.
+pub(crate) fn shot_problems(project: &Project, path: &Path, ids: &[String]) -> Vec<String> {
+    let mut stages = Stages::new(project, path);
+    let mut problems = Vec::new();
+    for id in ids {
+        let Ok(entry) = project.shot(id) else {
+            continue;
+        };
+        if entry.shot.is_stub() {
+            continue;
+        }
+        match stages.open(&entry) {
+            Ok((_, camera)) => problems.extend(
+                camera
+                    .problems
+                    .iter()
+                    .map(|problem| format!("shot \"{id}\": {problem}")),
+            ),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    problems
+}
+
+/// Render the first frame of each named shot into a folder, with
+/// everything sharp, and say what was written. Shots not yet blocked
+/// are left out.
+pub(crate) fn stills(
+    project: &Project,
+    path: &Path,
+    ids: &[String],
+    folder: &Path,
+    height: u32,
+) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(folder)
+        .map_err(|error| format!("could not make {}: {error}", folder.display()))?;
+    let mut studio = Studio::open()?;
+    let mut stages = Stages::new(project, path);
+    let gate = Gate::of(project);
+    let (width, height) = picture_size(project, None, Some(height));
+    let mut written = Vec::new();
+    for id in ids {
+        let entry = project.shot(id)?;
+        if entry.shot.is_stub() {
+            continue;
+        }
+        let (stage, camera) = stages.open(&entry)?;
+        let mut view = camera.at(project, entry.shot, stage, 0.0).view(&gate);
+        view.lens = None;
+        let exposure = query::exposure_settings(project, entry.shot)
+            .map_or(Exposure::Relative, Exposure::Physical);
+        let uploaded = studio.renderer.upload(&stage.scene);
+        let frame = studio
+            .renderer
+            .render_frame(&uploaded, &view, &plain_settings(exposure), width, height)
+            .map_err(|error| error.to_string())?;
+        let file = folder.join(crate::sheets::file_name(id));
+        std::fs::write(&file, frame.to_png().map_err(|error| error.to_string())?)
+            .map_err(|error| format!("could not write {}: {error}", file.display()))?;
+        written.push(file.display().to_string());
+    }
+    Ok(written)
+}
+
 /// Settings for a quick still with everything sharp.
 pub(crate) fn plain_settings(exposure: Exposure) -> RenderSettings {
     RenderSettings {
@@ -738,8 +806,16 @@ pub fn animatic(args: &AnimaticArgs) -> Result<Animatic, String> {
     let mut made = Vec::new();
     let mut warnings = Vec::new();
 
+    for id in &args.shot {
+        project.shot(id)?;
+    }
     for entry in &shots {
         let shot = entry.shot;
+        // Asked for some shots only: the frames of the rest are left as
+        // they are in the folder.
+        if !args.shot.is_empty() && !args.shot.contains(&shot.id) {
+            continue;
+        }
         if shot.is_stub() {
             // Not blocked yet: hold on its storyboard panel, or a blank
             // card, so that the cut still runs to length.

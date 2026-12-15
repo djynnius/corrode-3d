@@ -232,6 +232,10 @@ These are proposed targets, to be confirmed against real hardware once a prototy
 | M5 | References | Reference attachment, shot list ingest from images and CSV, compare tools, video frame extraction, MCP server. Done. Camera match from a still came in M7; incremental edits by patch (P1) are not done. |
 | M6 | Viewer | Desktop, Android and web viewer with timeline and reference overlay. Done, checked headless only. Notes from the viewer are not. |
 | M7 | Depth | Rigs, anamorphic, motion blur, IES, sun and sky, shot sheets, camera match from stills. Done. The sky is clear-weather only, IES spreads are averaged round the axis, and anamorphic lenses have no distortion or flare. |
+| M8 | Directing | Edit a project by JSON patch and say which shots changed; figure poses and walking along a path; follow, crane and rack-focus moves; the 180-degree line and continuity checks between shots. |
+| M9 | Light and colour | HDRI environment lighting, a library of film fixtures, `.cube` show LUTs, camera log encodings, per-light and motion-vector passes. |
+| M10 | Pipeline and API | Read-only USD import, a public Rust API with a matching WebAssembly/JavaScript API, hardware ray tracing where the backend has it, crates ready for crates.io. |
+| M11 | Hardening | Notes from the viewer, video references and a file picker in the viewer, panel finding tested on photographed sheets, a first tagged release. |
 
 A useful first release is M0 to M3: an agent can turn a shot list into a rendered animatic.
 

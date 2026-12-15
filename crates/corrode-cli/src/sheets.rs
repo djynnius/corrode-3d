@@ -255,7 +255,7 @@ fn wrapped(text: &str, most: usize) -> Vec<String> {
 
 /// A file name for a shot: its id, with anything a file system might
 /// mind replaced.
-fn file_name(id: &str) -> String {
+pub(crate) fn file_name(id: &str) -> String {
     let safe: String = id
         .chars()
         .map(|c| {

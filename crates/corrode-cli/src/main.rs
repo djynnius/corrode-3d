@@ -10,6 +10,7 @@ mod filmbacks;
 mod inspect;
 mod matchcam;
 mod mcp;
+mod patch;
 mod reference;
 mod refs;
 mod render;
@@ -110,6 +111,18 @@ enum Command {
     /// Say where the sun is for a place, date and time, and how strong
     /// daylight is then
     Sun(SunArgs),
+    /// Change a project by a JSON Patch and say which shots it touches
+    ///
+    /// A patch is a list of operations (RFC 6902):
+    ///   [{"op": "replace", "path": "/camera/lens_mm", "value": 50},
+    ///    {"op": "add", "path": "/sets/diner/lights/-", "value": {...}},
+    ///    {"op": "remove", "path": "/sets/diner/objects/@cup"}]
+    /// with "op" one of add, remove, replace, move, copy or test. A step
+    /// into a list is a number, - for the end, or @ and an id. All of the
+    /// patch is applied or none of it, and a project that would not be
+    /// sound is not written.
+    #[command(verbatim_doc_comment)]
+    Patch(patch::PatchArgs),
     /// Draw a set from above, with its lights and its shots' cameras
     Plan(PlanArgs),
     /// Make a page for each shot: a still, its lens, stop, focus, camera
@@ -549,6 +562,12 @@ struct AnimaticArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4096))]
     dof_samples: u32,
 
+    /// Render the frames of this shot only, leaving the others in the
+    /// folder as they are. May be given more than once. For after a
+    /// change that `corrode patch` says did not move shots in time.
+    #[arg(long)]
+    shot: Vec<String>,
+
     /// Blur what moves while the shutter is open, by the project's
     /// shutter angle. Each frame of a moving shot is then rendered eight
     /// times over.
@@ -802,6 +821,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Compare(args) => done(refs::compare(*args)),
         Command::Match(args) => done(matchcam::run(&args)),
         Command::Sun(args) => done(sheets::sun(&args)),
+        Command::Patch(args) => done(patch::run(&args)),
         Command::Plan(args) => done(sheets::plan(&args)),
         Command::Sheet(args) => done(sheets::sheets(&args)),
         Command::Mcp => Err("the tool server cannot be started from within itself".into()),

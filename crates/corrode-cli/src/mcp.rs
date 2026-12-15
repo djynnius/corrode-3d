@@ -310,6 +310,11 @@ const TOOLS: &[Tool] = &[
                 Kind::Flag,
                 "Blur what moves while the shutter is open. Moving shots take eight times as long.",
             ),
+            may(
+                "shot",
+                Kind::List,
+                "Render the frames of these shots only, leaving the rest of the folder as it is. Give the same output folder as before.",
+            ),
         ],
         writes: Writes::Folder,
         size: &[],
@@ -348,6 +353,31 @@ const TOOLS: &[Tool] = &[
             may("apply", Kind::Flag, "Write the camera found into the shot."),
         ],
         writes: Writes::Picture,
+        size: &[],
+    },
+    Tool {
+        name: "corrode_patch",
+        about: "Change a project a little at a time with a JSON Patch (RFC 6902), instead of writing the whole file again. Says which shots the change touches, so only those need looking at again, and can render a still of each. All of the patch is applied or none of it; a project that would not be sound is left as it was.",
+        command: &["patch"],
+        fields: &[
+            PROJECT,
+            need(
+                "ops",
+                Kind::Text,
+                "The patch, as JSON text: a list like [{\"op\": \"replace\", \"path\": \"/sets/diner/lights/@key/candela\", \"value\": 900}]. \"op\" is add, remove, replace, move, copy or test. A step into a list is a number, - for the end, or @ and an id.",
+            ),
+            may(
+                "dry_run",
+                Kind::Flag,
+                "Say what would change without changing the file.",
+            ),
+            may(
+                "render",
+                Kind::Text,
+                "Folder to render a still of each touched shot into.",
+            ),
+        ],
+        writes: Writes::Nothing,
         size: &[],
     },
     Tool {

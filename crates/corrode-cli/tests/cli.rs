@@ -876,6 +876,30 @@ fn the_preview_blurs_what_moves_by_the_shutter_angle() {
     let report = json(&output);
     assert_eq!(report["shots"][0]["rendered"], 24);
     assert_eq!(report["shots"][1]["rendered"], 1);
+    // One shot can be made again on its own; the rest is left alone.
+    let kept = std::fs::read(frames.join("frame_000012.png")).unwrap();
+    std::fs::remove_file(frames.join("frame_000030.png")).unwrap();
+    let output = corrode(&[
+        "animatic",
+        project.to_str().unwrap(),
+        "-o",
+        frames.to_str().unwrap(),
+        "--height",
+        "90",
+        "--no-burn-in",
+        "--shot",
+        "2",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let again = json(&output);
+    assert_eq!(again["shots"].as_array().unwrap().len(), 1);
+    assert_eq!(again["shots"][0]["id"], "2");
+    assert!(frames.join("frame_000030.png").exists());
+    assert_eq!(
+        std::fs::read(frames.join("frame_000012.png")).unwrap(),
+        kept
+    );
     let blurred =
         Frame::from_png(&std::fs::read(frames.join("frame_000012.png")).unwrap()).unwrap();
     let (width, _) = streak(&blurred);
@@ -991,6 +1015,116 @@ fn daylight_a_measured_lamp_an_anamorphic_lens_and_a_rig_work_together() {
         message.contains("light \\\"pendant\\\": lamp.ies: cannot be read"),
         "{message}"
     );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn patches_a_project_and_says_which_shots_changed() {
+    let project = example_project("patched", |_| {});
+    let folder = project.parent().unwrap().to_owned();
+    let patch = |arguments: &[&str]| {
+        let mut all = vec!["patch", project.to_str().unwrap()];
+        all.extend_from_slice(arguments);
+        all.push("--json");
+        corrode(&all)
+    };
+    let before = std::fs::read_to_string(&project).unwrap();
+
+    // A dry run says what would happen and writes nothing.
+    let ops = r#"[{"op": "replace", "path": "/sequences/0/scenes/0/shots/@1C/size", "value": "close-up"}]"#;
+    let output = patch(&["--ops", ops, "--dry-run"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["changed"], serde_json::json!(["1C"]));
+    assert_eq!(report["saved"], false);
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), before);
+
+    // From a file, for real, with a still of what changed.
+    let file = folder.join("change.json");
+    std::fs::write(
+        &file,
+        r#"[
+            {"op": "replace", "path": "/sequences/0/scenes/0/shots/@1C/size", "value": "close-up"},
+            {"op": "replace", "path": "/sequences/0/scenes/0/shots/@1E/seconds", "value": 5},
+            {"op": "add", "path": "/sequences/0/scenes/0/shots/-", "value":
+                {"id": "1G", "subject": "cup", "size": "insert", "seconds": 2}}
+        ]"#,
+    )
+    .unwrap();
+    let stills = folder.join("stills");
+    let mut arguments = vec![file.to_str().unwrap().to_owned()];
+    if can_render() {
+        arguments.extend(["--render".to_owned(), stills.to_str().unwrap().to_owned()]);
+        arguments.extend(["--height".to_owned(), "90".to_owned()]);
+    }
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let output = patch(&arguments);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["operations"], 3);
+    assert_eq!(report["changed"], serde_json::json!(["1C", "1E"]));
+    assert_eq!(report["added"], serde_json::json!(["1G"]));
+    assert_eq!(report["retimed"], true);
+    assert_eq!(report["saved"], true);
+    assert_eq!(report["problems"], serde_json::json!([]));
+    if can_render() {
+        let rendered: Vec<&str> = report["rendered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file.as_str().unwrap())
+            .collect();
+        assert_eq!(rendered.len(), 3);
+        for (file, id) in rendered.iter().zip(["1C", "1E", "1G"]) {
+            assert!(file.ends_with(&format!("{id}.png")), "{file}");
+            let frame = Frame::from_png(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(frame.height, 90);
+        }
+    }
+    // The file holds the change, in the order it was written in.
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+    let shots = &after["sequences"][0]["scenes"][0]["shots"];
+    assert_eq!(shots[2]["size"], "close-up");
+    assert_eq!(shots[6]["id"], "1G");
+    let was: Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(
+        after.as_object().unwrap().keys().collect::<Vec<_>>(),
+        was.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    assert!(
+        corrode(&["validate", project.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // A change that makes a shot impossible is saved, and said.
+    let ops = r#"[{"op": "replace", "path": "/sets/diner/objects/@counter/position", "value": [0, 0, 2.5]},
+                 {"op": "replace", "path": "/sets/diner/objects/@counter/size", "value": [4, 3, 3]}]"#;
+    let report = json(&patch(&["--ops", ops, "--dry-run"]));
+    let problems = report["problems"].to_string();
+    assert!(problems.contains("counter"), "{problems}");
+
+    // A patch that does not apply, or leaves no sound project, changes
+    // nothing.
+    let saved = std::fs::read_to_string(&project).unwrap();
+    for (ops, expected) in [
+        (
+            r#"[{"op": "remove", "path": "/sets/diner/objects/@mug"}]"#,
+            "has nothing called \\\"mug\\\"",
+        ),
+        (
+            r#"[{"op": "remove", "path": "/sets/diner/objects/@MARA"}]"#,
+            "the project would not be sound",
+        ),
+        ("[{", "the patch is not JSON"),
+    ] {
+        let output = patch(&["--ops", ops]);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), saved);
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }
 
