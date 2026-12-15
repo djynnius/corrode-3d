@@ -19,6 +19,7 @@ mod reference;
 mod refs;
 mod render;
 mod sheets;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -137,6 +138,10 @@ enum Command {
     /// sound is not written.
     #[command(verbatim_doc_comment)]
     Patch(patch::PatchArgs),
+    /// Replace corrode and corrode-view with the latest release. Also
+    /// `corrode --update`. Needs curl and tar
+    #[command(long_flag = "update")]
+    Update(update::UpdateArgs),
     /// Write the source of the documentation site, for mdbook to build
     #[command(hide = true)]
     DocsSite(docs::DocsArgs),
@@ -927,6 +932,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Match(args) => done(matchcam::run(&args)),
         Command::Sun(args) => done(sheets::sun(&args)),
         Command::Patch(args) => done(patch::run(&args)),
+        Command::Update(args) => done(update::run(&args)),
         Command::DocsSite(args) => done(docs::run(&args)),
         Command::Notes(args) => done(notes::run(&args)),
         Command::Continuity(args) => done(continuity::run(&args)),

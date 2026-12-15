@@ -18,6 +18,13 @@ That gives you `corrode`, the command, and `corrode-view`, the viewer. For
 Android there is the viewer alone, as an `.apk` on the
 [latest release](https://github.com/djynnius/corrode-3d/releases/latest).
 
+To move to a newer release later, or only ask whether there is one:
+
+```sh
+corrode update
+corrode update --check
+```
+
 To build it yourself instead, you need [Rust](https://rustup.rs) and a C linker:
 
 ```sh

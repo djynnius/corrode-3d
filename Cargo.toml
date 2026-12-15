@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -11,7 +11,7 @@ repository = "https://github.com/djynnius/corrode-3d"
 homepage = "https://djynnius.github.io/corrode-3d/"
 
 [workspace.dependencies]
-corrode-core = { path = "crates/corrode-core", version = "0.1.0" }
+corrode-core = { path = "crates/corrode-core", version = "0.1.1" }
 wgpu = "31"
 glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }

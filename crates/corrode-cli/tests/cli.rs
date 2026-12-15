@@ -2476,3 +2476,90 @@ fn notes_are_added_listed_and_marked_done() {
     assert_eq!(all["notes"][0]["done"], true);
     std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
 }
+
+/// Run one of the system's own tools, as `corrode update` does.
+fn system(name: &str) -> Command {
+    match std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
+        Some(root) => Command::new(Path::new(&root).join("System32").join(name)),
+        None => Command::new(name),
+    }
+}
+
+#[test]
+fn update_replaces_the_programs_only_with_a_sound_release() {
+    use sha2::{Digest, Sha256};
+
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", arch) => format!("{arch}-unknown-linux-gnu"),
+        ("macos", arch) => format!("{arch}-apple-darwin"),
+        _ => "x86_64-pc-windows-msvc".into(),
+    };
+    let end = std::env::consts::EXE_SUFFIX;
+    let folder = scratch("update");
+    let (bin, release) = (folder.join("bin"), folder.join("release"));
+    let inside = release.join(format!("corrode-{target}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&inside).unwrap();
+    let program = bin.join(format!("corrode{end}"));
+    let viewer = bin.join(format!("corrode-view{end}"));
+    std::fs::copy(env!("CARGO_BIN_EXE_corrode"), &program).unwrap();
+    std::fs::write(&viewer, "old").unwrap();
+    std::fs::copy(&program, inside.join(format!("corrode{end}"))).unwrap();
+    std::fs::write(inside.join(format!("corrode-view{end}")), "new").unwrap();
+    let archive = format!(
+        "corrode-{target}.{}",
+        if cfg!(windows) { "zip" } else { "tar.gz" }
+    );
+    let packed = system("tar")
+        .current_dir(&release)
+        .args(["-a", "-cf", &archive, &format!("corrode-{target}")])
+        .status()
+        .unwrap();
+    assert!(packed.success());
+
+    let slashes = release.to_str().unwrap().replace('\\', "/");
+    let base = format!("file:///{}", slashes.trim_start_matches('/'));
+    let update = || {
+        Command::new(&program)
+            .args(["update", "--to", "v9.9.9", "--json"])
+            .env("CORRODE_BASE_URL", &base)
+            .output()
+            .unwrap()
+    };
+
+    // A download that is not what the release says changes nothing.
+    let sums = release.join("SHA256SUMS");
+    std::fs::write(&sums, format!("{}  {archive}\n", "0".repeat(64))).unwrap();
+    let output = update();
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output)["error"].to_string();
+    assert!(error.contains("checksum mismatch"), "{error}");
+    assert_eq!(std::fs::read_to_string(&viewer).unwrap(), "old");
+
+    let sum: String = Sha256::digest(std::fs::read(release.join(&archive)).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(&sums, format!("{sum}  {archive}\n")).unwrap();
+    let output = update();
+    let report = json(&output);
+    assert_eq!(report["updated"], true, "{report}");
+    assert_eq!(report["release"], "9.9.9");
+    assert_eq!(std::fs::read_to_string(&viewer).unwrap(), "new");
+    let version = Command::new(&program).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let left: Vec<_> = std::fs::read_dir(&bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn update_leaves_a_build_from_source_alone() {
+    let output = corrode(&["--update", "--to", "v9.9.9", "--json"]);
+    let error = json(&output)["error"].to_string();
+    assert!(error.contains("built from source"), "{error}");
+}

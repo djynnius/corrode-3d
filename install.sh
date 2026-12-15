@@ -42,8 +42,10 @@ main() {
     tar -xzf "$work/$archive" -C "$work"
     mkdir -p "$install_dir"
     for program in corrode corrode-view; do
-        cp "$work/corrode-$target/$program" "$install_dir/$program"
-        chmod 755 "$install_dir/$program"
+        # Moved into place, as a program that is running cannot be written to.
+        cp "$work/corrode-$target/$program" "$install_dir/.$program.new"
+        chmod 755 "$install_dir/.$program.new"
+        mv -f "$install_dir/.$program.new" "$install_dir/$program"
     done
 
     echo "Installed corrode and corrode-view to $install_dir"

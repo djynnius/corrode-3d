@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 corrode-core.workspace = true
-corrode-film = { path = "../corrode-film", version = "0.1.0" }
+corrode-film = { path = "../corrode-film", version = "0.1.1" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "1"
