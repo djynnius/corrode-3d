@@ -513,9 +513,9 @@ struct ShotArgs {
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=4096))]
     dof_samples: u32,
 
-    /// With the reference renderer, blur what moves while the shutter is
-    /// open.
-    #[arg(long, help_heading = "Reference renderer")]
+    /// Blur what moves while the shutter is open, by the project's
+    /// shutter angle.
+    #[arg(long)]
     motion_blur: bool,
 
     #[command(flatten)]
@@ -548,6 +548,12 @@ struct AnimaticArgs {
     /// default of 1 leaves everything sharp, which is much faster.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4096))]
     dof_samples: u32,
+
+    /// Blur what moves while the shutter is open, by the project's
+    /// shutter angle. Each frame of a moving shot is then rendered eight
+    /// times over.
+    #[arg(long)]
+    motion_blur: bool,
 
     /// Leave the shot, lens and timecode off the pictures.
     #[arg(long)]

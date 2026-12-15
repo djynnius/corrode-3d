@@ -3,7 +3,7 @@
 //! Tests that render need a graphics adapter. Without one they are skipped
 //! with a note, unless `CORRODE_REQUIRE_GPU` is set, in which case they fail.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use corrode_core::frame::Frame;
@@ -710,19 +710,6 @@ fn reference_options_that_do_not_go_together_are_refused() {
         ],
         ".exr",
     );
-    let project = example_project("refused", |_| {});
-    refused(
-        &[
-            "shot",
-            project.to_str().unwrap(),
-            "1A",
-            "-o",
-            "picture.png",
-            "--motion-blur",
-        ],
-        "--renderer reference",
-    );
-    std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -778,6 +765,121 @@ fn traces_a_shot_with_and_without_motion_blur() {
             .unwrap()
             .contains("time ran out")
     );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn the_preview_blurs_what_moves_by_the_shutter_angle() {
+    if !can_render() {
+        return;
+    }
+    // A white post crosses a dark room at four metres a second, seen
+    // side on from five metres away.
+    let make = |name: &str, shutter: f64| {
+        let folder = scratch(name);
+        let project = folder.join("film.json");
+        let text = serde_json::json!({
+            "corrode": 1, "name": "Blur", "frame_rate": "24",
+            "picture": {"width": 480, "height": 270},
+            "camera": {"filmback": "super-35", "lens_mm": 35, "shutter_angle": shutter},
+            "sets": {"room": {
+                "surroundings": {"sky": [0, 0, 0], "ground": [0, 0, 0], "background": [0, 0, 0]},
+                "objects": [
+                    {"id": "floor", "type": "floor", "size": [20, 20], "color": [0.02, 0.02, 0.02]},
+                    {"id": "post", "type": "box", "size": [0.2, 2, 0.2], "color": [0.9, 0.9, 0.9]}
+                ],
+                "lights": [{"id": "sun", "type": "sun", "position": [0, 4, 6], "lux": 3}]
+            }},
+            "sequences": [{"name": "a", "scenes": [{"name": "1", "set": "room", "shots": [
+                {"id": "1", "seconds": 1,
+                 "camera": {"position": [0, 1, 5], "look_at": [0, 1, 0]},
+                 "action": [{"object": "post", "position": {"keys": [
+                     {"frame": 0, "value": [-2, 0, 0]}, {"frame": 24, "value": [2, 0, 0]}]}}]},
+                {"id": "2", "seconds": 1,
+                 "camera": {"position": [0, 1, 5], "look_at": [0, 1, 0]}}
+            ]}]}]
+        });
+        std::fs::write(&project, text.to_string()).unwrap();
+        (folder, project)
+    };
+    let render = |project: &Path, shot: &str, extra: &[&str]| {
+        let path = project.with_file_name(format!("{shot}{}.png", extra.len()));
+        let mut arguments = vec![
+            "shot",
+            project.to_str().unwrap(),
+            shot,
+            "--frame",
+            "12",
+            "-o",
+            path.to_str().unwrap(),
+            "--json",
+        ];
+        arguments.extend_from_slice(extra);
+        let output = corrode(&arguments);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(json(&output)["picture"]["renderer"], "preview");
+        Frame::from_png(&std::fs::read(path).unwrap()).unwrap()
+    };
+    // How many pixels across the middle row the post lights at all, and
+    // how bright the brightest of them is.
+    let streak = |frame: &Frame| {
+        let row = (frame.height / 2) as usize * frame.width as usize;
+        let values: Vec<u8> = (0..frame.width as usize)
+            .map(|x| frame.rgba[(row + x) * 4])
+            .collect();
+        let lit = values.iter().filter(|value| **value > 12).count();
+        (lit, *values.iter().max().unwrap())
+    };
+
+    let (folder, project) = make("preview-blur", 180.0);
+    let (sharp_width, sharp_peak) = streak(&render(&project, "1", &[]));
+    let (blur_width, blur_peak) = streak(&render(&project, "1", &["--motion-blur"]));
+    // At 180 degrees the shutter is open for 1/48 s, in which the post
+    // goes a twelfth of a metre: 12 pixels of this picture, on top of
+    // its own 27.
+    assert!((26..=29).contains(&sharp_width), "{sharp_width}");
+    assert!(
+        (37..=42).contains(&blur_width),
+        "{blur_width} against {sharp_width}"
+    );
+    // Its middle is covered the whole time, so it is as bright as ever.
+    assert!(
+        blur_peak.abs_diff(sharp_peak) <= 2,
+        "{blur_peak} {sharp_peak}"
+    );
+    // Nothing moves in shot 2, so asking for blur changes nothing.
+    assert!(render(&project, "2", &[]).rgba == render(&project, "2", &["--motion-blur"]).rgba);
+    std::fs::remove_dir_all(folder).unwrap();
+
+    // A narrower shutter blurs less: 45 degrees is a quarter of the time.
+    let (folder, project) = make("preview-blur-45", 45.0);
+    let (narrow_width, _) = streak(&render(&project, "1", &["--motion-blur"]));
+    assert!(
+        (29..=33).contains(&narrow_width),
+        "{narrow_width} against {sharp_width}"
+    );
+
+    // An animatic can be blurred too.
+    let frames = folder.join("frames");
+    let output = corrode(&[
+        "animatic",
+        project.to_str().unwrap(),
+        "-o",
+        frames.to_str().unwrap(),
+        "--height",
+        "90",
+        "--motion-blur",
+        "--no-burn-in",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["shots"][0]["rendered"], 24);
+    assert_eq!(report["shots"][1]["rendered"], 1);
+    let blurred =
+        Frame::from_png(&std::fs::read(frames.join("frame_000012.png")).unwrap()).unwrap();
+    let (width, _) = streak(&blurred);
+    assert!((9..=12).contains(&width), "{width}");
     std::fs::remove_dir_all(folder).unwrap();
 }
 

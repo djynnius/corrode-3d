@@ -219,7 +219,7 @@ const TOOLS: &[Tool] = &[
             may(
                 "motion_blur",
                 Kind::Flag,
-                "Reference renderer: blur what moves while the shutter is open.",
+                "Blur what moves while the shutter is open, by the project's shutter angle.",
             ),
             may(
                 "passes",
@@ -293,6 +293,11 @@ const TOOLS: &[Tool] = &[
                 "height",
                 Kind::Whole,
                 "Height of the pictures in pixels. Default 540.",
+            ),
+            may(
+                "motion_blur",
+                Kind::Flag,
+                "Blur what moves while the shutter is open. Moving shots take eight times as long.",
             ),
         ],
         writes: Writes::Folder,

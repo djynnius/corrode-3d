@@ -10,7 +10,7 @@ use corrode_core::frame::Frame;
 use corrode_core::gpu::{self, Gpu};
 use corrode_core::render::{Exposure, PICTURE_FORMAT, RenderSettings, Renderer, ToneMapping};
 use corrode_film::burnin::{self, BurnIn};
-use corrode_film::project::{Project, ShotRef};
+use corrode_film::project::{Project, Shot, ShotRef};
 use corrode_film::query::{self, ShotReport};
 use corrode_film::solve::{Gate, ShotCamera};
 use corrode_film::stage::{self, Stage};
@@ -22,6 +22,8 @@ use crate::{AnimaticArgs, DisplayArg, LookArgs, Report, ShotArgs, ToneMappingArg
 
 /// Moments across the open shutter that are traced for motion blur.
 const SHUTTER_STEPS: usize = 16;
+/// The same for each frame of an animatic, where there are many frames.
+const ANIMATIC_SHUTTER_STEPS: usize = 8;
 
 /// A graphics device and a renderer that makes pictures in memory.
 pub(crate) struct Studio {
@@ -438,9 +440,6 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
     stage.pose(entry.shot, f64::from(args.frame));
     let report = query::report(&project, &entry, stage, &camera, args.frame);
     let mut warnings = stage.warnings.clone();
-    if args.motion_blur && args.reference.renderer != crate::RendererArg::Reference {
-        return Err("--motion-blur needs the reference renderer: add --renderer reference".into());
-    }
 
     let picture = match &args.output {
         Some(output) => {
@@ -489,11 +488,26 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
                     &mut warnings,
                 )?)
             } else {
-                let uploaded = studio.renderer.upload(&stage.scene);
-                let frame = studio
-                    .renderer
-                    .render_frame(&uploaded, &view, &settings, width, height)
-                    .map_err(|error| error.to_string())?;
+                let moving = stage::moves_objects(entry.shot) || camera.moves(entry.shot);
+                let frame = if args.motion_blur && moving {
+                    let shutter = Shutter {
+                        project: &project,
+                        shot: entry.shot,
+                        camera: &camera,
+                        gate: &gate,
+                        settings: &settings,
+                        size: (width, height),
+                        steps: SHUTTER_STEPS,
+                        sharp: false,
+                    };
+                    shutter.expose(&mut studio, stage, args.frame)?
+                } else {
+                    let uploaded = studio.renderer.upload(&stage.scene);
+                    studio
+                        .renderer
+                        .render_frame(&uploaded, &view, &settings, width, height)
+                        .map_err(|error| error.to_string())?
+                };
                 let png = frame.to_png().map_err(|error| error.to_string())?;
                 std::fs::write(output, png)
                     .map_err(|error| format!("could not write {}: {error}", output.display()))?;
@@ -527,6 +541,96 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
         picture,
         warnings,
     })
+}
+
+/// The light a picture's value stands for, by the sRGB curve.
+fn linear_from_encoded(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encoded_from_linear(light: f32) -> u8 {
+    let value = if light <= 0.003_130_8 {
+        light * 12.92
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    };
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// What it takes to make one frame of a shot with the preview renderer
+/// as a camera would: over the time its shutter is open.
+struct Shutter<'a> {
+    project: &'a Project,
+    shot: &'a Shot,
+    camera: &'a ShotCamera,
+    gate: &'a Gate,
+    settings: &'a RenderSettings,
+    size: (u32, u32),
+    /// How many moments of the open shutter to render.
+    steps: usize,
+    /// Leave depth of field out.
+    sharp: bool,
+}
+
+impl Shutter<'_> {
+    /// Render the moments and average their light. The stage is left
+    /// posed at the frame.
+    ///
+    /// The pictures are averaged after they have been developed for the
+    /// screen, so something moving that is bright enough to clip smears
+    /// a little darker than film would have it. The reference renderer
+    /// averages the light itself.
+    fn expose(&self, studio: &mut Studio, stage: &mut Stage, frame: u32) -> Result<Frame, String> {
+        let open = self.project.camera.shutter_angle / 360.0;
+        let objects_move = stage::moves_objects(self.shot);
+        let mut uploaded = None;
+        let mut light: Vec<f32> = Vec::new();
+        let mut first = None;
+        for step in 0..self.steps {
+            let time = f64::from(frame)
+                + open * (f64::from(step as u32) + 0.5) / f64::from(self.steps as u32);
+            if objects_move || uploaded.is_none() {
+                stage.pose(self.shot, time);
+                uploaded = Some(studio.renderer.upload(&stage.scene));
+            }
+            let mut view = self
+                .camera
+                .at(self.project, self.shot, stage, time)
+                .view(self.gate);
+            if self.sharp {
+                view.lens = None;
+            }
+            let picture = studio
+                .renderer
+                .render_frame(
+                    uploaded.as_ref().expect("uploaded above"),
+                    &view,
+                    self.settings,
+                    self.size.0,
+                    self.size.1,
+                )
+                .map_err(|error| error.to_string())?;
+            light.resize(picture.rgba.len(), 0.0);
+            for (sum, value) in light.iter_mut().zip(&picture.rgba) {
+                *sum += linear_from_encoded(*value);
+            }
+            first.get_or_insert(picture);
+        }
+        stage.pose(self.shot, f64::from(frame));
+        let mut picture = first.expect("there is at least one step");
+        let steps = self.steps as f32;
+        for (index, (value, sum)) in picture.rgba.iter_mut().zip(&light).enumerate() {
+            if index % 4 != 3 {
+                *value = encoded_from_linear(sum / steps);
+            }
+        }
+        Ok(picture)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -712,10 +816,24 @@ pub fn animatic(args: &AnimaticArgs) -> Result<Animatic, String> {
                         view.lens = None;
                     }
                     rendered += 1;
-                    let picture = studio
-                        .renderer
-                        .render_frame(&uploaded, &view, &settings, width, height)
-                        .map_err(|error| error.to_string())?;
+                    let picture = if args.motion_blur {
+                        let shutter = Shutter {
+                            project: &project,
+                            shot,
+                            camera: &camera,
+                            gate: &gate,
+                            settings: &settings,
+                            size: (width, height),
+                            steps: ANIMATIC_SHUTTER_STEPS,
+                            sharp: args.dof_samples <= 1,
+                        };
+                        shutter.expose(&mut studio, stage, frame)?
+                    } else {
+                        studio
+                            .renderer
+                            .render_frame(&uploaded, &view, &settings, width, height)
+                            .map_err(|error| error.to_string())?
+                    };
                     held.insert(picture).clone()
                 }
             };
