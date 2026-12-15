@@ -72,21 +72,34 @@ pub struct Subject {
     pub half_width: f32,
     /// The way it faces, level with the floor.
     pub facing: Vec3,
+    /// Whether it is a person whose trunk is upright, framed by the parts
+    /// of the body. Anything else, a lying figure included, is framed as
+    /// a thing.
     pub is_figure: bool,
+    /// For a figure: how high the hip joints are, and how far the trunk
+    /// tips forward, in radians.
+    pub hip_rise: f32,
+    pub lean: f32,
+    /// For a lying figure: where its eyes are.
+    eyes: Option<Vec3>,
 }
 
 impl Subject {
     pub fn of(stage: &Stage, index: usize) -> Self {
         let object = &stage.objects[index];
-        match object.figure_height {
-            Some(height) => Self {
+        let posture = object.posture.filter(|posture| posture.upright);
+        match (object.figure_height, posture) {
+            (Some(height), Some(posture)) => Self {
                 base: object.position,
                 height,
                 half_width: figure::SHOULDER_WIDTH * height * 0.5,
                 facing: object.facing(),
                 is_figure: true,
+                hip_rise: posture.hip_rise,
+                lean: posture.lean,
+                eyes: None,
             },
-            None => {
+            _ => {
                 let bounds = object.bounds();
                 let size = bounds.size();
                 let center = bounds.center();
@@ -96,19 +109,59 @@ impl Subject {
                     half_width: size.x.max(size.z) * 0.5,
                     facing: object.facing(),
                     is_figure: false,
+                    hip_rise: 0.0,
+                    lean: 0.0,
+                    eyes: object
+                        .posture
+                        .map(|posture| object.matrix().transform_point3(posture.eye)),
                 }
             }
         }
     }
 
-    /// A point at a fraction of the subject's height.
+    /// How high above its base a part of the subject is. `fraction` is
+    /// the part's height on the whole subject: for a person, on one
+    /// standing, so that the chest of someone sitting is still their
+    /// chest.
+    pub fn rise(&self, fraction: f32) -> f32 {
+        if !self.is_figure {
+            self.height * fraction
+        } else if fraction >= figure::HIP {
+            self.hip_rise + (fraction - figure::HIP) * self.height * self.lean.cos()
+        } else {
+            self.hip_rise * fraction / figure::HIP
+        }
+    }
+
+    /// Where a part of the subject is, by its height as a fraction.
     pub fn at(&self, fraction: f32) -> Vec3 {
-        self.base + Vec3::Y * self.height * fraction
+        let forward = if self.is_figure && fraction > figure::HIP {
+            (fraction - figure::HIP) * self.height * self.lean.sin()
+        } else {
+            0.0
+        };
+        self.base + Vec3::Y * self.rise(fraction) + self.facing * forward
     }
 
     /// What a lens focuses on: the eyes of a person, the middle of a thing.
     pub fn focus_point(&self) -> Vec3 {
-        self.at(if self.is_figure { figure::EYE } else { 0.5 })
+        self.eyes
+            .unwrap_or_else(|| self.at(if self.is_figure { figure::EYE } else { 0.5 }))
+    }
+
+    /// The size a picture amounts to when it is this many metres high
+    /// where the subject is.
+    pub fn size_in(&self, picture_height: f64) -> Size {
+        let wanted = |size: Size| {
+            let (low, high, fill) = span(size);
+            f64::from((self.rise(high) - self.rise(low)) / fill).max(1e-6)
+        };
+        let distance = |size: Size| (picture_height.ln() - wanted(size).ln()).abs();
+        Size::ALL
+            .into_iter()
+            .filter(|size| *size != Size::Insert)
+            .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+            .expect("there are sizes")
     }
 }
 
@@ -232,7 +285,8 @@ fn horizontal(vector: Vec3) -> Vec3 {
 /// the subject's base of the middle of the picture.
 fn framing(size: Size, headroom: Option<f32>, subject: &Subject, aspect: f64) -> (f32, f32) {
     let (low, high, fill) = span(size);
-    let mut picture = (high - low) * subject.height / fill;
+    let covered = subject.rise(high) - subject.rise(low);
+    let mut picture = covered / fill;
     // Whole-subject sizes must also fit the subject's width.
     if matches!(
         size,
@@ -244,9 +298,9 @@ fn framing(size: Size, headroom: Option<f32>, subject: &Subject, aspect: f64) ->
     let headroom = match size {
         // Cuts through the forehead, so there is no room above the head.
         Size::ExtremeCloseUp => 0.0,
-        _ => headroom.unwrap_or((1.0 - (high - low) * subject.height / picture) * 0.5),
+        _ => headroom.unwrap_or((1.0 - covered / picture) * 0.5),
     };
-    let top = high * subject.height + headroom * picture;
+    let top = subject.rise(high) + headroom * picture;
     (picture, top - picture * 0.5)
 }
 
@@ -339,7 +393,7 @@ impl ShotCamera {
                     ));
                 }
                 Some(lens) => {
-                    let seen = size_seen(gate.height_at(distance, lens) / f64::from(main.height));
+                    let seen = main.size_in(gate.height_at(distance, lens));
                     if shot.size.is_some() && seen != size {
                         camera.problems.push(format!(
                             "from behind \"{}\" a {lens} mm lens gives a {}, not the {} asked for; use about {needed:.0} mm, or leave out \"lens_mm\" to have it chosen",
@@ -391,9 +445,9 @@ impl ShotCamera {
             let position = match shot.height {
                 Some(height) => {
                     let above = match height {
-                        Height::Named(HeightName::Eye) => framed.height * figure::EYE,
-                        Height::Named(HeightName::Shoulder) => framed.height * figure::SHOULDER,
-                        Height::Named(HeightName::Hip) => framed.height * figure::HIP,
+                        Height::Named(HeightName::Eye) => framed.rise(figure::EYE),
+                        Height::Named(HeightName::Shoulder) => framed.rise(figure::SHOULDER),
+                        Height::Named(HeightName::Hip) => framed.rise(figure::HIP),
                         Height::Named(HeightName::Ground) => LOWEST,
                         Height::Metres(metres) => metres,
                     };
@@ -824,6 +878,67 @@ mod tests {
             problems.contains("rig: \"shake\" must be from 0 to 3"),
             "{problems}"
         );
+    }
+
+    #[test]
+    fn someone_sitting_is_framed_by_where_their_body_is() {
+        // A chair's worth of height off: the hips at 0.48 m, not 0.9.
+        let sat = r#", {"id": "ANA", "type": "figure", "height": 1.7, "pose": "sitting",
+            "position": [10, 0, 0]}"#;
+        let solved = solve_with(
+            sat,
+            r#"{"id": "1", "subject": "ANA", "size": "medium-close-up", "headroom": 0.08}"#,
+        );
+        assert!(
+            solved.camera.problems.is_empty(),
+            "{:?}",
+            solved.camera.problems
+        );
+        let hips = 1.7 * figure::KNEE;
+        let chest = hips + 1.7 * (figure::CHEST - figure::HIP);
+        let crown = hips + 1.7 * (1.0 - figure::HIP);
+        let (_, bottom) = solved.project(Vec3::new(10.0, chest, 0.0));
+        let (_, top) = solved.project(Vec3::new(10.0, crown, 0.0));
+        assert!(
+            close(bottom, -1.0, 2e-3) && close(top, 1.0 - 2.0 * 0.08, 2e-3),
+            "{bottom} {top}"
+        );
+        // The camera is at her eye level, which is lower, and as far off
+        // as for someone standing: it is the same amount of her.
+        let state = solved.state(0.0);
+        let standing =
+            solve(r#"{"id": "1", "subject": "MARA", "size": "medium-close-up", "headroom": 0.08}"#);
+        assert!(close(
+            state.position.z,
+            standing.state(0.0).position.z,
+            1e-3
+        ));
+        assert!(state.position.y < standing.state(0.0).position.y - 0.35);
+        // Focus is on her eyes where they are.
+        let eyes = hips + 1.7 * (figure::EYE - figure::HIP);
+        let subject = Subject::of(&solved.stage, solved.stage.find("ANA").unwrap());
+        assert!(close(subject.focus_point().y, eyes, 1e-3));
+        // A full shot takes in less: she is 1.29 m high, not 1.7, and it
+        // is still called a full shot.
+        let full = solve_with(sat, r#"{"id": "1", "subject": "ANA", "size": "full"}"#);
+        let subject = Subject::of(&full.stage, full.stage.find("ANA").unwrap());
+        let (_, feet) = full.project(Vec3::new(10.0, 0.0, 0.0));
+        let (_, head) = full.project(Vec3::new(10.0, subject.rise(1.0), 0.0));
+        assert!(close(head - feet, 2.0 * 0.84, 5e-3), "{feet} {head}");
+        let gate = Gate::of(&full.project);
+        let away = f64::from(full.state(0.0).position.z);
+        assert_eq!(subject.size_in(gate.height_at(away, 50.0)), Size::Full);
+
+        // Someone lying is framed whole, as a thing, and focused on at
+        // the eyes.
+        let lying = solve_with(
+            r#", {"id": "ANA", "type": "figure", "height": 1.7, "pose": "lying",
+                "position": [10, 0, 0]}"#,
+            r#"{"id": "1", "subject": "ANA", "size": "full", "side": "profile-left", "angle": "high"}"#,
+        );
+        let subject = Subject::of(&lying.stage, lying.stage.find("ANA").unwrap());
+        assert!(!subject.is_figure && subject.height < 0.3);
+        assert!(subject.focus_point().y < 0.2 && subject.focus_point().z < -0.6);
     }
 
     #[test]

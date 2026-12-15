@@ -11,6 +11,8 @@ use corrode_core::time::FrameRate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use corrode_core::glam::Vec3;
+
 use crate::animate::{Animated, Ease};
 use crate::filmbacks;
 
@@ -337,6 +339,9 @@ pub struct Object {
     /// Light the surface gives off itself.
     #[serde(default)]
     pub glow: Option<[f32; 3]>,
+    /// How a figure holds itself: standing unless said.
+    #[serde(default)]
+    pub pose: Option<crate::figure::PoseName>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -677,6 +682,130 @@ pub struct Action {
     pub position: Option<Animated<[f32; 3]>>,
     #[serde(default)]
     pub rotation_deg: Option<Animated<[f32; 3]>>,
+    /// A way along the ground to travel at a speed, instead of
+    /// `position`. The object turns to face the way it goes, and a figure
+    /// walks or runs in step with the ground.
+    #[serde(default)]
+    pub path: Option<PathSpec>,
+    /// How a figure holds itself during this shot.
+    #[serde(default)]
+    pub pose: Option<crate::figure::PoseName>,
+}
+
+/// A way to travel: from point to point at a speed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathSpec {
+    /// The places to pass through, in order: two or more.
+    pub points: Vec<[f32; 3]>,
+    /// Metres a second once up to speed. A walk is about 1.4, a run 4.
+    pub speed: f32,
+    /// Seconds into the shot at which to set off.
+    #[serde(default)]
+    pub start_s: f64,
+    /// Seconds taken to get up to speed, and to stop at the end.
+    #[serde(default = "default_ease_s")]
+    pub ease_s: f64,
+}
+
+fn default_ease_s() -> f64 {
+    0.5
+}
+
+/// Where something on a path is at a moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathPoint {
+    pub position: [f32; 3],
+    /// The way it is heading: degrees about Y, 0 facing +Z.
+    pub heading_deg: f32,
+    /// Metres covered so far.
+    pub travelled: f32,
+    /// Whether it is on its way, rather than waiting or arrived.
+    pub moving: bool,
+}
+
+impl PathSpec {
+    /// Length of the whole way, in metres.
+    pub fn length(&self) -> f32 {
+        self.points
+            .windows(2)
+            .map(|pair| Vec3::from(pair[0]).distance(Vec3::from(pair[1])))
+            .sum()
+    }
+
+    /// Seconds spent speeding up, which is also those spent slowing.
+    fn ramp_s(&self) -> f64 {
+        // On a short way there is no time to reach full speed for long.
+        self.ease_s
+            .min(f64::from(self.length()) / f64::from(self.speed))
+    }
+
+    /// Seconds the journey takes, start to stop.
+    pub fn duration_s(&self) -> f64 {
+        f64::from(self.length()) / f64::from(self.speed) + self.ramp_s()
+    }
+
+    /// The point a distance along the way.
+    fn along(&self, distance: f32) -> Vec3 {
+        let mut left = distance.max(0.0);
+        for pair in self.points.windows(2) {
+            let (from, to) = (Vec3::from(pair[0]), Vec3::from(pair[1]));
+            let length = from.distance(to);
+            if left <= length && length > 0.0 {
+                return from.lerp(to, left / length);
+            }
+            left -= length;
+        }
+        Vec3::from(*self.points.last().expect("paths have points"))
+    }
+
+    /// Where something travelling the path is, so many seconds into the
+    /// shot.
+    pub fn at(&self, seconds: f64) -> PathPoint {
+        let (length, speed) = (f64::from(self.length()), f64::from(self.speed));
+        let (ramp, total) = (self.ramp_s(), self.duration_s());
+        let time = (seconds - self.start_s).clamp(0.0, total);
+        let travelled = if ramp <= 0.0 {
+            speed * time
+        } else if time < ramp {
+            speed * time * time / (2.0 * ramp)
+        } else if time <= total - ramp {
+            speed * (time - ramp * 0.5)
+        } else {
+            length - speed * (total - time).powi(2) / (2.0 * ramp)
+        }
+        .clamp(0.0, length) as f32;
+        // The heading is taken a little behind to a little ahead, which
+        // turns corners smoothly.
+        let reach = 0.2_f32.min(length as f32 * 0.5);
+        let middle = travelled.clamp(reach, length as f32 - reach);
+        let way = self.along(middle + reach) - self.along(middle - reach);
+        PathPoint {
+            position: self.along(travelled).to_array(),
+            heading_deg: way.x.atan2(way.z).to_degrees(),
+            travelled,
+            moving: seconds > self.start_s && seconds < self.start_s + total,
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        if self.points.len() < 2 {
+            return Some("needs two or more \"points\"".into());
+        }
+        if self.points.iter().flatten().any(|value| !value.is_finite()) {
+            return Some("\"points\" must be numbers".into());
+        }
+        if self.length() < 1e-3 {
+            return Some("its \"points\" are all in one place".into());
+        }
+        if !(self.speed > 0.0 && self.speed.is_finite()) {
+            return Some("\"speed\" must be greater than 0, in metres a second".into());
+        }
+        if !(self.start_s >= 0.0 && self.ease_s >= 0.0) {
+            return Some("\"start_s\" and \"ease_s\" must not be negative".into());
+        }
+        None
+    }
 }
 
 /// One shot. Describe it in film terms (`subject`, `size`, `angle` and so
@@ -1025,6 +1154,9 @@ impl Object {
             ObjectType::Model if self.scale.is_some() && !good(self.scale) => {
                 "\"scale\" must be greater than 0"
             }
+            _ if self.pose.is_some() && self.kind != ObjectType::Figure => {
+                "only a figure has a \"pose\""
+            }
             _ => return None,
         };
         Some(missing.into())
@@ -1151,6 +1283,26 @@ impl Shot {
                 if let Some(problem) = problem {
                     problems.push(format!("action[{index}].{field}: {problem}"));
                 }
+            }
+            if let Some(path) = &action.path {
+                if let Some(problem) = path.problem() {
+                    problems.push(format!("action[{index}].path: {problem}"));
+                }
+                if action.position.is_some() {
+                    problems.push(format!(
+                        "action[{index}]: give \"path\" or \"position\", not both"
+                    ));
+                }
+            }
+            let is_figure = set
+                .objects
+                .iter()
+                .any(|object| object.id == action.object && object.kind == ObjectType::Figure);
+            if action.pose.is_some() && !is_figure {
+                problems.push(format!(
+                    "action[{index}].pose: \"{}\" is not a figure, and only figures have poses",
+                    action.object
+                ));
             }
         }
 

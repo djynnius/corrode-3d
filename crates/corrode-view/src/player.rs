@@ -251,10 +251,15 @@ impl Film {
         let name = self.set_of(slot).to_owned();
         if !self.stages.contains_key(&name) {
             let set = &self.project.sets[&name];
+            let rate = self.project.frame_rate().as_f64();
             let built = match &self.files {
                 Files::Folder(folder) => Stage::build(set, folder),
                 held => Stage::build_from(set, &|file| held.read(file)),
-            };
+            }
+            .map(|mut stage| {
+                stage.frames_per_second = rate;
+                stage
+            });
             self.stages.insert(name.clone(), built);
         }
         let [sequence, scene, shot] = self.slots[slot].path;

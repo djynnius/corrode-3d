@@ -87,8 +87,9 @@ impl<'a> Stages<'a> {
                 .sets
                 .get(name)
                 .ok_or_else(|| format!("there is no set \"{name}\""))?;
-            let stage = Stage::build(set, &self.folder)
+            let mut stage = Stage::build(set, &self.folder)
                 .map_err(|error| format!("set \"{name}\": {error}"))?;
+            stage.frames_per_second = self.project.frame_rate().as_f64();
             self.built.insert(name.to_owned(), stage);
         }
         Ok(self.built.get_mut(name).expect("the set was just built"))
@@ -105,8 +106,9 @@ impl<'a> Stages<'a> {
         let name = &entry.scene.set;
         if !self.built.contains_key(name) {
             let set = &self.project.sets[name];
-            let stage = Stage::build(set, &self.folder)
+            let mut stage = Stage::build(set, &self.folder)
                 .map_err(|error| format!("set \"{name}\": {error}"))?;
+            stage.frames_per_second = self.project.frame_rate().as_f64();
             self.built.insert(name.clone(), stage);
         }
         let stage = self.built.get_mut(name).expect("the set was just built");

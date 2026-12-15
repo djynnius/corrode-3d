@@ -11,7 +11,7 @@ use corrode_core::scene::{
 };
 use corrode_core::shapes;
 
-use crate::figure;
+use crate::figure::{self, PoseName};
 use crate::project::{LightSpec, LightType, Object, ObjectType, Set, Shot};
 
 /// An object of the set, placed.
@@ -22,6 +22,11 @@ pub struct StageObject {
     pub node: usize,
     /// Stature in metres, for figures.
     pub figure_height: Option<f32>,
+    /// How a figure is holding itself now.
+    pub posture: Option<Posture>,
+    /// For a figure: its mesh and material in the scene, the pose the set
+    /// gives it, and the pose and step of its stride that its mesh shows.
+    figure: Option<FigureParts>,
     /// Where the set puts the object, before any shot moves it.
     rest_position: Vec3,
     rest_rotation_deg: Vec3,
@@ -34,6 +39,31 @@ pub struct StageObject {
     /// The box around the object, relative to its node.
     local_bounds: Bounds,
 }
+
+/// How a figure is holding itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Posture {
+    pub pose: PoseName,
+    /// Height of the hip joints above where the figure stands, in metres.
+    pub hip_rise: f32,
+    /// How far the trunk tips forward, in radians.
+    pub lean: f32,
+    /// Where the eyes are, in the figure's own space.
+    pub eye: Vec3,
+    /// Whether the trunk is upright. A lying figure is framed as a thing.
+    pub upright: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FigureParts {
+    mesh: usize,
+    material: usize,
+    rest: PoseName,
+    shown: (PoseName, u32),
+}
+
+/// How finely a stride is cut up: a mesh is built for each step of it.
+const STRIDE_STEPS: u32 = 48;
 
 /// A light of the set, in the terms needed to work out exposure.
 #[derive(Clone, Debug)]
@@ -56,6 +86,9 @@ pub struct StageLight {
 
 /// A set ready to film.
 pub struct Stage {
+    /// How many frames there are to a second, which sets how far things
+    /// on a path have gone by a frame. 24 until told otherwise.
+    pub frames_per_second: f64,
     pub scene: Scene,
     pub objects: Vec<StageObject>,
     pub lights: Vec<StageLight>,
@@ -292,6 +325,18 @@ enum Models<'a> {
     Read(&'a dyn Fn(&str) -> Result<Vec<u8>, String>),
 }
 
+impl Posture {
+    fn of(pose: PoseName, figure: &figure::Figure) -> Self {
+        Self {
+            pose,
+            hip_rise: figure.hip_rise,
+            lean: figure.lean,
+            eye: figure.eye,
+            upright: figure.upright,
+        }
+    }
+}
+
 impl Stage {
     /// Build a set. Model files are looked for relative to `folder`.
     pub fn build(set: &Set, folder: &Path) -> Result<Self, String> {
@@ -310,6 +355,7 @@ impl Stage {
 
     fn build_using(set: &Set, folder: Models<'_>) -> Result<Self, String> {
         let mut stage = Self {
+            frames_per_second: 24.0,
             scene: Scene::default(),
             objects: Vec::new(),
             lights: Vec::new(),
@@ -381,6 +427,7 @@ impl Stage {
             ObjectType::Figure => {
                 let height = object.height.unwrap_or(figure::DEFAULT_HEIGHT);
                 figure_height = Some(height);
+                // Built standing; `pose` below gives it its pose.
                 figure::mesh(height)
             }
             ObjectType::Model => {
@@ -409,6 +456,21 @@ impl Stage {
         let child = self.scene.add_mesh(mesh, Transform::IDENTITY);
         self.scene.nodes[child].parent = Some(node);
         self.push_object(object, node, figure_height, scale, triangles);
+        if let Some(height) = figure_height {
+            let added = self.objects.last_mut().expect("just pushed");
+            let standing = figure::posed(height, PoseName::Standing, 0.0);
+            added.posture = Some(Posture::of(PoseName::Standing, &standing));
+            added.figure = Some(FigureParts {
+                mesh: self.scene.nodes[child]
+                    .mesh
+                    .expect("the child holds the mesh"),
+                material,
+                rest: object.pose.unwrap_or_default(),
+                shown: (PoseName::Standing, 0),
+            });
+            let index = self.objects.len() - 1;
+            self.show_pose(index, object.pose.unwrap_or_default(), 0);
+        }
         Ok(())
     }
 
@@ -426,6 +488,8 @@ impl Stage {
             id: object.id.clone(),
             node,
             figure_height,
+            posture: None,
+            figure: None,
             rest_position: position,
             rest_rotation_deg: rotation_deg,
             scale,
@@ -704,11 +768,37 @@ impl Stage {
         Ok(())
     }
 
-    /// Put every object where the shot has it at a frame of the shot.
+    /// Give a figure the mesh of a pose, at a step of its stride.
+    fn show_pose(&mut self, index: usize, pose: PoseName, step: u32) {
+        let object = &mut self.objects[index];
+        let (Some(parts), Some(height)) = (&mut object.figure, object.figure_height) else {
+            return;
+        };
+        if parts.shown == (pose, step) {
+            return;
+        }
+        parts.shown = (pose, step);
+        let posed = figure::posed(height, pose, step as f32 / STRIDE_STEPS as f32);
+        object.posture = Some(Posture::of(pose, &posed));
+        let mesh = posed.mesh.with_material(parts.material);
+        let mut triangles = Vec::new();
+        triangles_of(&mesh, Mat4::IDENTITY, &mut triangles);
+        object.local_bounds = bounds_of(&triangles);
+        object.triangles = triangles;
+        self.scene.meshes[parts.mesh] = mesh;
+    }
+
+    /// Put every object where the shot has it at a frame of the shot,
+    /// and every figure in its pose.
     pub fn pose(&mut self, shot: &Shot, frame: f64) {
-        for object in &mut self.objects {
+        let seconds = frame / self.frames_per_second;
+        for index in 0..self.objects.len() {
+            let object = &mut self.objects[index];
             object.position = object.rest_position;
             object.rotation_deg = object.rest_rotation_deg;
+            let mut pose = object.figure.map(|parts| parts.rest);
+            // How far a figure on a path has come, if it is on its way.
+            let mut travelled = None;
             for action in shot
                 .action
                 .iter()
@@ -717,13 +807,44 @@ impl Stage {
                 if let Some(position) = &action.position {
                     object.position = Vec3::from(position.at(frame));
                 }
+                if let Some(path) = &action.path {
+                    let point = path.at(seconds);
+                    object.position = Vec3::from(point.position);
+                    object.rotation_deg = Vec3::new(0.0, point.heading_deg, 0.0);
+                    if point.moving && action.pose.is_none() && pose.is_some() {
+                        // Faster than a brisk walk is a run.
+                        pose = Some(if path.speed > 2.5 {
+                            PoseName::Running
+                        } else {
+                            PoseName::Walking
+                        });
+                    }
+                    travelled = Some(point.travelled);
+                }
                 if let Some(rotation_deg) = &action.rotation_deg {
                     object.rotation_deg = Vec3::from(rotation_deg.at(frame));
+                }
+                if action.pose.is_some() && pose.is_some() {
+                    pose = action.pose;
                 }
             }
             let transform = &mut self.scene.nodes[object.node].transform;
             transform.translation = object.position;
             transform.rotation = rotation(object.rotation_deg);
+
+            if let (Some(pose), Some(height)) = (pose, object.figure_height) {
+                // Along a path the legs keep step with the ground: two
+                // steps to a stride. Elsewhere a stride is held half way.
+                let step = match (pose.step(), travelled) {
+                    (Some(length), Some(travelled)) => {
+                        let strides = travelled / (2.0 * length * height);
+                        (strides.fract() * STRIDE_STEPS as f32) as u32 % STRIDE_STEPS
+                    }
+                    (Some(_), None) => STRIDE_STEPS / 4,
+                    (None, _) => 0,
+                };
+                self.show_pose(index, pose, step);
+            }
         }
     }
 
@@ -755,7 +876,8 @@ impl Stage {
 /// Whether a shot moves anything on the set.
 pub fn moves_objects(shot: &Shot) -> bool {
     shot.action.iter().any(|action| {
-        action.position.as_ref().is_some_and(|value| value.moves())
+        action.path.is_some()
+            || action.position.as_ref().is_some_and(|value| value.moves())
             || action
                 .rotation_deg
                 .as_ref()
@@ -794,6 +916,191 @@ mod tests {
         assert_eq!(stage.objects[2].figure_height, Some(1.6));
         // No lights were given, so one was added and said so.
         assert_eq!(stage.warnings.len(), 1);
+    }
+
+    /// A set with a walker and a crate, and a shot with these actions.
+    fn acted(walker: &str, action: &str) -> Result<(Stage, Project), String> {
+        let text = format!(
+            r#"{{"corrode": 1, "name": "t", "frame_rate": "25",
+            "sets": {{"s": {{"objects": [
+                {{"id": "floor", "type": "floor", "size": [40, 40]}},
+                {{"id": "MARA", "type": "figure", "height": 1.7 {walker}}},
+                {{"id": "crate", "type": "box", "size": [1, 1, 1], "position": [9, 0, 9]}}]}}}},
+            "sequences": [{{"name": "a", "scenes": [{{"name": "1", "set": "s", "shots": [
+                {{"id": "1", "seconds": 10,
+                  "camera": {{"position": [0, 1.5, 12], "look_at": [0, 1, 0]}},
+                  "action": [{action}]}}]}}]}}]}}"#
+        );
+        let project = Project::from_json(&text).map_err(|problems| problems.join("; "))?;
+        let mut stage = Stage::build(&project.sets["s"], Path::new("."))?;
+        stage.frames_per_second = project.frame_rate().as_f64();
+        Ok((stage, project))
+    }
+
+    #[test]
+    fn a_figure_walks_a_path_in_step_and_stops_standing() {
+        // Four metres along X, then four along Z, at a walk.
+        let (mut stage, project) = acted(
+            "",
+            r#"{"object": "MARA", "path": {"points": [[0, 0, 0], [4, 0, 0], [4, 0, 4]],
+                "speed": 1.6, "start_s": 1, "ease_s": 0.5}}"#,
+        )
+        .unwrap();
+        let shot = project.shots()[0].shot;
+        let at = |stage: &mut Stage, seconds: f64| {
+            stage.pose(shot, seconds * 25.0);
+            let mara = &stage.objects[1];
+            (
+                mara.position,
+                mara.rotation_deg.y,
+                mara.posture.unwrap().pose,
+            )
+        };
+        // Waiting to set off: standing at the start, turned the way it
+        // will go.
+        let (position, heading, pose) = at(&mut stage, 0.5);
+        assert_eq!(position, Vec3::ZERO);
+        assert!(
+            (heading - 90.0).abs() < 1e-3 && pose == PoseName::Standing,
+            "{heading}"
+        );
+        // Up to speed after half a second, having covered 0.4 m; then
+        // 1.6 m every second.
+        let (position, _, pose) = at(&mut stage, 1.5);
+        assert!((position.x - 0.4).abs() < 1e-4, "{position}");
+        assert_eq!(pose, PoseName::Walking);
+        let (position, heading, _) = at(&mut stage, 2.5);
+        assert!(
+            (position - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4,
+            "{position}"
+        );
+        assert!((heading - 90.0).abs() < 1e-3);
+        // Round the corner it faces the new way, having turned through it.
+        let (position, heading, _) = at(&mut stage, 3.75);
+        assert!(
+            (position - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-3,
+            "{position}"
+        );
+        assert!((heading - 45.0).abs() < 1.0, "{heading}");
+        let (position, heading, _) = at(&mut stage, 4.5);
+        assert!(
+            (position - Vec3::new(4.0, 0.0, 1.2)).length() < 1e-3,
+            "{position}"
+        );
+        assert!(heading.abs() < 1e-3);
+        // Eight metres at 1.6 m/s, and half a second for getting going
+        // and stopping: arrived, and standing, at 6.5 s.
+        let (position, _, pose) = at(&mut stage, 6.4);
+        assert!(position.z < 4.0 && pose == PoseName::Walking);
+        let (position, heading, pose) = at(&mut stage, 6.6);
+        assert_eq!(position, Vec3::new(4.0, 0.0, 4.0));
+        assert!(heading.abs() < 1e-3 && pose == PoseName::Standing);
+
+        // The legs keep step with the ground: a stride of 1.394 m for
+        // someone 1.7 m tall, so the same legs every 1.394 m and the
+        // other legs half way between.
+        let legs = |stage: &mut Stage, travelled: f64| {
+            // Cruising: travelled = 1.6 (t - 1.25).
+            stage.pose(shot, (travelled / 1.6 + 1.25) * 25.0);
+            let mara = &stage.objects[1];
+            let bounds = mara.local_bounds;
+            (bounds.min.z, bounds.max.z, mara.triangles.len())
+        };
+        let (a, b) = (legs(&mut stage, 1.0), legs(&mut stage, 1.0 + 1.394));
+        assert!(
+            (a.0 - b.0).abs() < 0.03 && (a.1 - b.1).abs() < 0.03,
+            "{a:?} {b:?}"
+        );
+        let passing = legs(&mut stage, 1.394);
+        let spread = legs(&mut stage, 1.394 * 1.25);
+        assert!(
+            spread.1 - spread.0 > passing.1 - passing.0 + 0.3,
+            "{passing:?} {spread:?}"
+        );
+        assert_eq!(a.2, passing.2);
+        // The scene's mesh is the one being checked against.
+        let mesh = stage.objects[1].figure.unwrap().mesh;
+        let mut seen = Vec::new();
+        triangles_of(&stage.scene.meshes[mesh], Mat4::IDENTITY, &mut seen);
+        assert_eq!(seen, stage.objects[1].triangles);
+        assert!(moves_objects(shot));
+    }
+
+    #[test]
+    fn poses_come_from_the_set_or_the_shot_and_things_can_travel_too() {
+        // Sitting on the set; the shot has her run, and a crate slide.
+        let (mut stage, project) = acted(
+            r#", "pose": "sitting""#,
+            r#"{"object": "crate", "path": {"points": [[9, 0, 9], [9, 0, 5]], "speed": 2, "ease_s": 0}}"#,
+        )
+        .unwrap();
+        let shot = project.shots()[0].shot;
+        let sitting = stage.objects[1].posture.unwrap();
+        assert_eq!(sitting.pose, PoseName::Sitting);
+        assert!((stage.objects[1].bounds().max.y - 1.29).abs() < 0.03);
+        stage.pose(shot, 25.0);
+        assert_eq!(stage.objects[1].posture.unwrap(), sitting);
+        // The crate has gone two metres and faces the way it goes.
+        assert!((stage.objects[2].position - Vec3::new(9.0, 0.0, 7.0)).length() < 1e-4);
+        assert!((stage.objects[2].rotation_deg.y.abs() - 180.0).abs() < 1e-3);
+        assert!(stage.objects[2].posture.is_none());
+
+        // A pose in the shot wins over the set's, and over the walk a
+        // path would give; faster than 2.5 m/s is a run.
+        let fast = r#"{"object": "MARA", "path": {"points": [[0, 0, 0], [0, 0, 30]], "speed": 4}}"#;
+        let (mut stage, project) = acted(r#", "pose": "sitting""#, fast).unwrap();
+        stage.pose(project.shots()[0].shot, 50.0);
+        assert_eq!(stage.objects[1].posture.unwrap().pose, PoseName::Running);
+        let crawl = r#"{"object": "MARA", "pose": "crouching",
+            "path": {"points": [[0, 0, 0], [0, 0, 30]], "speed": 0.5}}"#;
+        let (mut stage, project) = acted("", crawl).unwrap();
+        stage.pose(project.shots()[0].shot, 50.0);
+        assert_eq!(stage.objects[1].posture.unwrap().pose, PoseName::Crouching);
+        // Lying, she is found where she lies.
+        let (mut stage, project) = acted("", r#"{"object": "MARA", "pose": "lying"}"#).unwrap();
+        stage.pose(project.shots()[0].shot, 0.0);
+        let bounds = stage.objects[1].bounds();
+        assert!(
+            bounds.max.y < 0.3 && bounds.max.z - bounds.min.z > 1.6,
+            "{bounds:?}"
+        );
+        assert!(stage.containing(Vec3::new(0.0, 0.1, -0.4), &[]).is_some());
+        assert!(stage.containing(Vec3::new(0.0, 1.0, 0.0), &[]).is_none());
+
+        for (walker, action, expected) in [
+            (
+                "",
+                r#"{"object": "crate", "pose": "sitting"}"#,
+                "\"crate\" is not a figure",
+            ),
+            (
+                "",
+                r#"{"object": "MARA", "path": {"points": [[0, 0, 0]], "speed": 1}}"#,
+                "action[0].path: needs two or more \"points\"",
+            ),
+            (
+                "",
+                r#"{"object": "MARA", "path": {"points": [[0, 0, 0], [1, 0, 0]], "speed": 0}}"#,
+                "\"speed\" must be greater than 0",
+            ),
+            (
+                "",
+                r#"{"object": "MARA", "position": [1, 0, 0],
+                    "path": {"points": [[0, 0, 0], [1, 0, 0]], "speed": 1}}"#,
+                "give \"path\" or \"position\", not both",
+            ),
+            (
+                "",
+                r#"{"object": "MARA", "pose": "flying"}"#,
+                "unknown variant `flying`",
+            ),
+        ] {
+            let problem = acted(walker, action).map(|_| ()).unwrap_err();
+            assert!(
+                problem.contains(expected),
+                "wanted {expected:?} in {problem:?}"
+            );
+        }
     }
 
     #[test]

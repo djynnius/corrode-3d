@@ -7,7 +7,7 @@ use corrode_core::glam::{Vec3, Vec4};
 use serde::Serialize;
 
 use crate::project::{LightType, Project, Shot};
-use crate::solve::{CameraState, Gate, ShotCamera, Subject, size_seen};
+use crate::solve::{CameraState, Gate, ShotCamera, Subject};
 use crate::stage::Stage;
 
 /// How many points of each object are tested to see how much of it shows.
@@ -202,8 +202,8 @@ pub fn report(
         SubjectReport {
             id: stage.objects[index].id.clone(),
             distance_m: f64::from((point - state.position).length()),
-            size: size_seen(picture_height / f64::from(subject.height)).name(),
-            height_in_picture: f64::from(subject.height) / picture_height,
+            size: subject.size_in(picture_height).name(),
+            height_in_picture: f64::from(subject.rise(1.0)) / picture_height,
             at: place(point).unwrap_or([f32::NAN; 2]),
             in_focus: focus
                 .as_ref()
