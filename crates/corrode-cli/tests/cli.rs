@@ -883,6 +883,117 @@ fn the_preview_blurs_what_moves_by_the_shutter_angle() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn daylight_a_measured_lamp_an_anamorphic_lens_and_a_rig_work_together() {
+    // Where the sun is needs no graphics.
+    let output = corrode(&[
+        "sun",
+        "--latitude",
+        "34.05",
+        "--longitude=-118.25",
+        "--date",
+        "2026-09-15",
+        "--time",
+        "17:40",
+        "--utc-offset=-7",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let sun = json(&output);
+    let (bearing, up) = (
+        sun["azimuth_deg"].as_f64().unwrap(),
+        sun["elevation_deg"].as_f64().unwrap(),
+    );
+    assert!(
+        (255.0..270.0).contains(&bearing) && (10.0..20.0).contains(&up),
+        "{sun}"
+    );
+    assert!(sun["sun_lux"].as_f64().unwrap() > 30_000.0);
+    assert_eq!(sun["surroundings"]["sun"]["utc_offset"], -7.0);
+
+    let project = example_project("depth", |project| {
+        project["camera"]["squeeze"] = 2.into();
+        project["camera"]["iso"] = 100.into();
+        project["camera"]["t_stop"] = 8.into();
+        project["sets"]["diner"]["surroundings"] = sun["surroundings"].clone();
+        project["sets"]["diner"]["lights"][1] = serde_json::json!({
+            "id": "pendant", "type": "point", "position": [0, 2.4, 0.5], "ies": "lamp.ies",
+        });
+        let shots = &mut project["sequences"][0]["scenes"][0]["shots"];
+        // 1E pushes in 0.4 m: fine on a dolly, not on sticks.
+        shots[4]["rig"] = serde_json::json!({ "type": "dolly" });
+        shots[5]["rig"] = serde_json::json!({ "type": "handheld" });
+    });
+    let folder = project.parent().unwrap().to_owned();
+    std::fs::write(
+        folder.join("lamp.ies"),
+        "IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 0\n0 60 90\n0\n900 0 0\n",
+    )
+    .unwrap();
+    // A shot with problems is still described, and fails.
+    let describe = |shot: &str, fine: bool| {
+        let output = corrode(&["shot", project.to_str().unwrap(), shot, "--json"]);
+        assert_eq!(output.status.success(), fine, "{output:?}");
+        json(&output)
+    };
+    let pushed = describe("1E", true);
+    assert_eq!(pushed["camera"]["squeeze"], 2.0);
+    assert_eq!(pushed["problems"], serde_json::json!([]));
+    let notes = pushed["notes"].to_string();
+    assert!(notes.contains("on a dolly: 0.40 m of track"), "{notes}");
+    // The sun is there to be metered, low in the west behind the side
+    // wall, which shades her from it.
+    let sunlight = pushed["exposure"]["lights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|light| light["id"] == "sun")
+        .unwrap_or_else(|| panic!("{}", pushed["exposure"]));
+    assert_eq!(sunlight["lux"], 0.0);
+    assert!(pushed["exposure"]["ambient_lux"].as_f64().unwrap() > 1000.0);
+
+    // The same push on a tripod is a problem, and validate says so too.
+    let mut text: Value =
+        serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+    text["sequences"][0]["scenes"][0]["shots"][4]["rig"]["type"] = "tripod".into();
+    std::fs::write(&project, text.to_string()).unwrap();
+    let problems = describe("1E", false)["problems"].to_string();
+    assert!(
+        problems.contains("a tripod stays where it is"),
+        "{problems}"
+    );
+
+    if can_render() {
+        let picture = folder.join("1F.png");
+        let output = corrode(&[
+            "shot",
+            project.to_str().unwrap(),
+            "1F",
+            "-o",
+            picture.to_str().unwrap(),
+            "--height",
+            "90",
+            "--json",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let frame = Frame::from_png(&std::fs::read(picture).unwrap()).unwrap();
+        // The picture keeps its shape: the squeeze is the lens's, not
+        // the picture's.
+        assert_eq!((frame.width, frame.height), (215, 90));
+    }
+    // A lamp file that is missing is named.
+    std::fs::remove_file(folder.join("lamp.ies")).unwrap();
+    let output = corrode(&["shot", project.to_str().unwrap(), "1F", "--json"]);
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("light \\\"pendant\\\": lamp.ies: cannot be read"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// A storyboard sheet: paper with framed panels in rows, each with a
 /// figure drawn in it.
 fn storyboard(columns: u32, rows: u32) -> Frame {

@@ -284,6 +284,7 @@ impl ShotCamera {
         };
         if shot.camera.is_some() {
             camera.check(shot, stage, &camera.at(project, shot, stage, 0.0), "");
+            camera.check_rig(project, shot, stage);
             return Ok(camera);
         }
         let Some(subject_index) = subject else {
@@ -469,7 +470,49 @@ impl ShotCamera {
             let end = camera.at(project, shot, stage, last);
             camera.check(shot, stage, &end, " by the end of the move");
         }
+        camera.check_rig(project, shot, stage);
         Ok(camera)
+    }
+
+    /// Hold the shot against what its rig can do.
+    fn check_rig(&mut self, project: &Project, shot: &Shot, stage: &Stage) {
+        let Some(rig) = &shot.rig else { return };
+        let frames = project.shot_frames(shot).max(1);
+        let path: Vec<Vec3> = (0..frames)
+            .map(|frame| self.placed(project, shot, stage, f64::from(frame)).0)
+            .collect();
+        let from: Vec<usize> = shot.from.iter().filter_map(|id| stage.find(id)).collect();
+        let (problems, notes) = rig.check(&path, project.frame_rate().as_f64(), stage, &from);
+        self.problems.extend(problems);
+        self.notes.extend(notes);
+    }
+
+    /// Where the camera is and how it is turned at a frame, before any
+    /// unsteadiness of its rig.
+    fn placed(&self, project: &Project, shot: &Shot, stage: &Stage, frame: f64) -> (Vec3, Quat) {
+        let subject = self.subject.map(|index| Subject::of(stage, index));
+        match (&self.rig, &shot.camera) {
+            (Rig::Placed, Some(placed)) => {
+                let position = Vec3::from(placed.position.at(frame));
+                let target = match (&placed.look_at, subject) {
+                    (Some(look_at), _) => Vec3::from(look_at.at(frame)),
+                    (None, Some(subject)) => subject.focus_point(),
+                    (None, None) => position + Vec3::NEG_Z,
+                };
+                let rotation = rotation_looking_along(target - position, Vec3::Y)
+                    * Quat::from_rotation_z(-shot.dutch_deg.to_radians());
+                (position, rotation)
+            }
+            (
+                Rig::Solved {
+                    position,
+                    rotation,
+                    target,
+                },
+                _,
+            ) => moved(project, shot, *position, *rotation, *target, frame),
+            (Rig::Placed, None) => (Vec3::ZERO, Quat::IDENTITY),
+        }
     }
 
     /// Note anything that makes the camera position unusable.
@@ -497,28 +540,13 @@ impl ShotCamera {
     /// frame.
     pub fn at(&self, project: &Project, shot: &Shot, stage: &Stage, frame: f64) -> CameraState {
         let subject = self.subject.map(|index| Subject::of(stage, index));
-        let (position, rotation) = match (&self.rig, &shot.camera) {
-            (Rig::Placed, Some(placed)) => {
-                let position = Vec3::from(placed.position.at(frame));
-                let target = match (&placed.look_at, subject) {
-                    (Some(look_at), _) => Vec3::from(look_at.at(frame)),
-                    (None, Some(subject)) => subject.focus_point(),
-                    (None, None) => position + Vec3::NEG_Z,
-                };
-                let rotation = rotation_looking_along(target - position, Vec3::Y)
-                    * Quat::from_rotation_z(-shot.dutch_deg.to_radians());
-                (position, rotation)
-            }
-            (
-                Rig::Solved {
-                    position,
-                    rotation,
-                    target,
-                },
-                _,
-            ) => moved(project, shot, *position, *rotation, *target, frame),
-            (Rig::Placed, None) => (Vec3::ZERO, Quat::IDENTITY),
-        };
+        let (mut position, mut rotation) = self.placed(project, shot, stage, frame);
+        if let Some(rig) = &shot.rig {
+            let seconds = frame / project.frame_rate().as_f64();
+            let (offset, turn) = rig.unsteadiness(&shot.id, seconds);
+            position += rotation * offset;
+            rotation *= turn;
+        }
 
         let forward = rotation * Vec3::NEG_Z;
         let focus_point = match &shot.focus {
@@ -547,6 +575,7 @@ impl ShotCamera {
     /// Whether the camera changes over the shot.
     pub fn moves(&self, shot: &Shot) -> bool {
         shot.camera_move.is_some()
+            || shot.rig.as_ref().is_some_and(|rig| rig.shake() > 0.0)
             || shot.camera.as_ref().is_some_and(|camera| {
                 camera.position.moves() || camera.look_at.as_ref().is_some_and(|look| look.moves())
             })
@@ -721,6 +750,79 @@ mod tests {
         assert!(
             problems[0].starts_with("camera.squeeze: must be from 1"),
             "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_shot_is_held_to_what_its_rig_can_do() {
+        // Seen from her side, clear of Joe. A push in of 1.5 m over the two seconds of the shot, on track.
+        let push = |rig: &str| {
+            solve(&format!(
+                r#"{{"id": "1", "subject": "MARA", "side": "profile-left", "size": "medium", "seconds": 2,
+                    "move": {{"type": "push-in", "distance_m": 1.5}}, "rig": {rig}}}"#
+            ))
+            .camera
+        };
+        let dolly = push(r#"{"type": "dolly"}"#);
+        assert!(dolly.problems.is_empty(), "{:?}", dolly.problems);
+        assert!(
+            dolly
+                .notes
+                .iter()
+                .any(|note| note.starts_with("on a dolly: 1.50 m of track")),
+            "{:?}",
+            dolly.notes
+        );
+        let short = push(r#"{"type": "dolly", "track_m": 1}"#);
+        assert!(short.problems[0].contains("needs 1.50 m of track and there are 1 m"));
+        let slow = push(r#"{"type": "dolly", "max_speed": 0.5}"#);
+        assert!(
+            slow.problems[0].contains("a dolly manages 0.5 m/s"),
+            "{:?}",
+            slow.problems
+        );
+        let sticks = push(r#"{"type": "tripod"}"#);
+        assert!(sticks.problems[0].contains("a tripod stays where it is"));
+
+        // A pan is all a tripod needs.
+        let pan = solve(
+            r#"{"id": "1", "subject": "MARA", "side": "profile-left", "size": "medium",
+                "move": {"type": "pan-left", "angle_deg": 20}, "rig": {"type": "tripod"}}"#,
+        );
+        assert!(pan.camera.problems.is_empty(), "{:?}", pan.camera.problems);
+
+        // Handheld, a shot with no move still moves, a little, and the
+        // same way each time it is asked.
+        let shot = |rig: &str| {
+            solve(&format!(
+                r#"{{"id": "1", "subject": "MARA", "side": "profile-left", "size": "medium" {rig}}}"#
+            ))
+        };
+        let (held, steady) = (shot(r#", "rig": {"type": "handheld"}"#), shot(""));
+        let entry = held.project.shots()[0];
+        assert!(held.camera.moves(entry.shot));
+        assert!(!steady.camera.moves(steady.project.shots()[0].shot));
+        let apart = held
+            .state(7.0)
+            .position
+            .distance(steady.state(7.0).position);
+        assert!(apart > 1e-4 && apart < 0.03, "{apart}");
+        assert_eq!(held.state(7.0), held.state(7.0));
+        assert_ne!(held.state(7.0).rotation, held.state(8.0).rotation);
+        assert!(
+            held.camera.problems.is_empty(),
+            "{:?}",
+            held.camera.problems
+        );
+
+        // A rig that makes no sense is caught when the project is read.
+        let text = serde_json::to_string(&held.project)
+            .unwrap()
+            .replace("\"shake\":null", "\"shake\":7");
+        let problems = Project::from_json(&text).unwrap_err().join("\n");
+        assert!(
+            problems.contains("rig: \"shake\" must be from 0 to 3"),
+            "{problems}"
         );
     }
 

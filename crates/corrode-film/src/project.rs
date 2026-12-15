@@ -740,6 +740,10 @@ pub struct Shot {
     pub camera: Option<PlacedCamera>,
     #[serde(default, rename = "move")]
     pub camera_move: Option<Move>,
+    /// What the camera is mounted on. The shot is then checked against
+    /// what that can do, and a handheld camera is given its unsteadiness.
+    #[serde(default)]
+    pub rig: Option<crate::rig::RigSpec>,
     #[serde(default)]
     pub action: Vec<Action>,
     /// Pictures and films to work from.
@@ -1276,6 +1280,9 @@ impl Shot {
                 problems.push("move.start_s: must not be negative".into());
             }
             positive(&mut problems, "move.duration_s", camera_move.duration_s);
+        }
+        if let Some(problem) = self.rig.as_ref().and_then(|rig| rig.problem()) {
+            problems.push(format!("rig: {problem}"));
         }
         problems
     }

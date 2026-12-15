@@ -4,7 +4,7 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 6, viewer.** Corrode takes a project file that
+**Status: milestone 7, depth.** Corrode takes a project file that
 describes sets and shots in film terms ("medium close-up of MARA over JOE's
 shoulder, push in 40 cm"), works out exact cameras, answers questions about
 each shot without rendering it, and renders stills and an animatic. It
@@ -18,7 +18,11 @@ path-traced reference that also writes EXR files with render passes.
 Rendering runs from the command line with no display needed. The viewer
 plays a project shot by shot on desktop, Android and in the browser, with a
 timeline, a camera to look around the set with, and each shot's reference
-laid over the picture.
+laid over the picture. Sets can be lit by the sun for a place, date and
+time, and by lamps from their makers' IES files; lenses can be anamorphic;
+shots can be held to what a tripod, dolly, crane, operator or drone can do;
+a camera can be solved from marks on a photograph; and each shot comes out
+as a sheet with its still, its numbers and a plan of the set.
 
 ## Install
 
@@ -121,7 +125,66 @@ with an error. `corrode validate` does the same for the whole project.
 
 `corrode animatic` writes every frame in order with the shot, lens, timecode
 and frame number on it. Shots where nothing moves are rendered once.
-`--video` joins them into a film file and needs `ffmpeg`.
+`--video` joins them into a film file and needs `ffmpeg`. `--motion-blur`
+blurs what moves by the shutter angle.
+
+### Daylight, lamps, lenses and rigs
+
+```sh
+corrode sun --latitude 34.05 --longitude=-118.25 \
+    --date 2026-09-15 --time 17:40 --utc-offset=-7
+```
+
+- **Sun and sky.** A set's `surroundings` may have a `sun` with a
+  `latitude`, `longitude`, `date`, `time` and `utc_offset` (or an
+  `azimuth_deg` and `elevation_deg` outright), and `north_deg` to say which
+  way north is on the set. Corrode puts a sun where it would be, as strong
+  and as warm as it would be under a clear sky, with sky and ground light
+  to match. The position is good to a few hundredths of a degree and is
+  tested against almanac values. It is in real units, so the camera needs
+  an `iso` and a `t_stop`. `corrode sun` gives the same numbers without a
+  project.
+- **IES lamps.** A point or spot light may name an `ies` file from its
+  maker. It then shines towards `aim` (straight down with none) with the
+  spread and strength the file gives; `candela` sets its peak or `lumens`
+  its whole output instead. Both renderers and the light meter use it.
+- **Anamorphic lenses.** `camera.squeeze` (1.3, 1.5, 1.8 or 2) makes the
+  lenses anamorphic: for the same focal length the picture takes in that
+  many times more across, from a taller piece of the sensor, and
+  out-of-focus lights are upright ovals.
+- **Motion blur.** `--motion-blur` on `shot` and `animatic` blurs what
+  moves while the shutter is open, camera included, by the project's
+  `shutter_angle`.
+- **Rigs.** A shot may have a `rig`: `tripod`, `dolly` (`track_m`), `crane`
+  (`arm_m`, `base`), `handheld` (`shake`) or `drone`, each with a
+  `max_speed`, `min_height` and `max_height`. The shot is then a problem
+  if the rig could not do it: a tripod that travels, more track than there
+  is, a move that bends or rises on a dolly, a camera beyond the crane's
+  arm, a move too fast, a camera that passes through something on the way,
+  or sticks standing where a table is. A handheld camera is given a small,
+  repeatable unsteadiness.
+
+### Matching a photograph, plans and shot sheets
+
+```sh
+corrode match film.json marks.json --shot 1A --apply   # camera from a still
+corrode plan film.json -o plan.svg                     # the set from above
+corrode plan film.json --view front -o front.png       # or in elevation
+corrode sheet film.json -o sheets/                     # a page for each shot
+```
+
+- `match` solves where a camera stood, how it was turned and its focal
+  length from a few places marked on a photograph whose positions on the
+  set are known: points (a floor corner, the top of a door) and lines (an
+  edge of a wall). It reports how far each mark lands from where it was
+  put, in pixels, and how sure the position is. `--apply` writes the
+  camera into a shot; `-o` draws the marks over the picture to check.
+- `plan` draws a set to scale with its objects, lights and each shot's
+  camera, what it takes in and where a move takes it, as SVG or PNG, from
+  the top, the front or the side.
+- `sheet` makes a page for each shot: the still, lens, stop, focus, camera
+  height, tilt, distance to the subject, the move and rig, the light on the
+  subject, any problems, and a plan. The same numbers come back as data.
 
 ### References and shot lists
 
@@ -269,7 +332,10 @@ light the two renderers agree to within a few percent, which is tested.
 - `--seed`: the same scene, seed and sample count give the same picture,
   byte for byte, on the same graphics device.
 - `--motion-blur`, for `shot`, blurs whatever moves while the shutter is
-  open, camera included, using the project's shutter angle.
+  open, camera included, using the project's shutter angle. The reference
+  renderer averages the light itself; the preview averages finished
+  pictures, which is the same except where something moving is bright
+  enough to clip.
 - An output ending in `.exr` holds scene light instead of a display picture:
   linear ACEScg, as exposed by the camera and before any tone curve, as
   16-bit floats (`--exr-bits 32` for 32-bit), with the colour space
@@ -296,7 +362,9 @@ Both:
   ODT) for sRGB and Rec.709 displays, checked against OpenColorIO to within
   one 8-bit step. Khronos PBR Neutral is there as an alternative.
 - Depth of field from a thin lens; blur size is tested against the lens
-  formula.
+  formula. Anamorphic lenses blur into ovals.
+- Lights shaped by IES files, tested against the file's own figures.
+- Motion blur by shutter angle.
 - Exposure by ISO 12232 saturation-based sensitivity.
 
 Preview only: shadows from the brightest directional light alone, a soft sky
@@ -306,16 +374,14 @@ multisampling.
 Reference only: light bounced between surfaces, shadows from every light,
 light from glowing surfaces (checked against the calculated light under a
 glowing panel to within 1%), the sky and ground lighting the scene with
-proper shadowing, motion blur, EXR output and passes.
+proper shadowing, EXR output and passes.
 
 Not yet: poses for figures (they only stand), following a moving subject
-with the solver, white balance, shot sheets and plan views, notes written
-from the viewer, video references shown in the viewer, opening a file from
-inside the viewer, solving a
-camera from points marked on a reference still, changing a project by
-patches, named camera
-models (give the sensor size instead), anamorphic lenses, focus breathing
-and lens distortion, HDR (PQ) and P3 displays, auto-exposure, animation and
+with the solver, white balance, notes written from the viewer, video
+references shown in the viewer, opening a file from inside the viewer,
+changing a project by patches, named camera models (give the sensor size
+instead), focus breathing and lens distortion (anamorphic lenses included:
+no barrel distortion, flares or breathing), HDR (PQ) and P3 displays, auto-exposure, animation and
 skinning (files show their rest pose), image-based lighting, shadows from
 point and spot lights in the preview, and any glTF extension beyond
 `KHR_lights_punctual` and `KHR_materials_emissive_strength`.
@@ -334,12 +400,22 @@ photographed ones. The outline measure in `compare` says whether edges fall
 in the same places; it does not know what the edges are of. Cut detection
 is `ffmpeg`'s, and misses dissolves.
 
+Known limits of daylight, lamps and rigs: the sky is a clear one only (no
+cloud, haze or overcast), lit evenly from blue above to ground below
+rather than brighter round the sun, and the sun is not drawn as a disc. An
+IES lamp's spread is taken as the same all the way round its axis, so a
+lamp that throws further one way than another is averaged; only type C
+files are read; and a set can use four different files. Rig checks follow
+the camera, not the whole machine: a dolly's track is straight and level,
+a crane is an arm of one length from a pivot, and things on the set are
+checked where they are at the start of the shot. The camera match assumes
+square pixels and a lens with no distortion, centred on the picture.
+
 Known limits of the reference renderer: there is no denoiser, so bright
 reflections off metal onto other surfaces stay grainy for a long time;
 every surface is treated as two-sided; textures always repeat, and all of a
 scene's images are resized to one size; passes are taken through the middle
-of each pixel, without smoothing; motion blur is for `shot` only, and the
-animatic uses the preview renderer; per-light passes and motion vectors are
+of each pixel, without smoothing; the animatic uses the preview renderer; per-light passes and motion vectors are
 not written. It has been timed only on a software graphics device (about
 0.4 s a sample at 1920x1080), and the viewer's switch has not yet been tried
 on a real screen.

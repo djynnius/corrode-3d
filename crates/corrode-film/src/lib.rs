@@ -12,6 +12,7 @@ pub mod panels;
 pub mod plan;
 pub mod project;
 pub mod query;
+pub mod rig;
 pub mod shotlist;
 pub mod solve;
 pub mod stage;

@@ -229,9 +229,9 @@ These are proposed targets, to be confirmed against real hardware once a prototy
 | M2 | Physical camera and light | Filmbacks, lenses, depth of field, photometric lights, exposure, ACES output. Accuracy tests passing. Done, except named camera models, area lights and HDR displays, which wait on later milestones. |
 | M3 | Shots | Project structure, shot grammar, framing solver, queries, keyframe animation, animatic export. Done, except figure poses, skeletal animation from glTF and continuity checks, which wait on later milestones. |
 | M4 | Reference renderer | Path tracer on all backends, EXR, render passes. Done, except motion-vector and per-light passes, and it is not yet timed on a hardware GPU or tried in a browser or on a phone. |
-| M5 | References | Reference attachment, shot list ingest from images and CSV, compare tools, video frame extraction, MCP server. Done. Camera match from a still (P1) and incremental edits by patch (P1) are not. |
+| M5 | References | Reference attachment, shot list ingest from images and CSV, compare tools, video frame extraction, MCP server. Done. Camera match from a still came in M7; incremental edits by patch (P1) are not done. |
 | M6 | Viewer | Desktop, Android and web viewer with timeline and reference overlay. Done, checked headless only. Notes from the viewer are not. |
-| M7 | Depth | Rigs, anamorphic, motion blur, IES, sun and sky, shot sheets, camera match from stills. |
+| M7 | Depth | Rigs, anamorphic, motion blur, IES, sun and sky, shot sheets, camera match from stills. Done. The sky is clear-weather only, IES spreads are averaged round the axis, and anamorphic lenses have no distortion or flare. |
 
 A useful first release is M0 to M3: an agent can turn a shot list into a rendered animatic.
 

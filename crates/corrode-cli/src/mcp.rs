@@ -75,6 +75,17 @@ const fn bare(name: &'static str, kind: Kind, about: &'static str) -> Field {
     }
 }
 
+/// Given with a flag, and needed.
+const fn need(name: &'static str, kind: Kind, about: &'static str) -> Field {
+    Field {
+        name,
+        kind,
+        about,
+        positional: false,
+        required: true,
+    }
+}
+
 const fn may(name: &'static str, kind: Kind, about: &'static str) -> Field {
     Field {
         name,
@@ -337,6 +348,32 @@ const TOOLS: &[Tool] = &[
             may("apply", Kind::Flag, "Write the camera found into the shot."),
         ],
         writes: Writes::Picture,
+        size: &[],
+    },
+    Tool {
+        name: "corrode_sun",
+        about: "Where the sun is for a place, date and time, and how strong daylight is then under a clear sky. Also gives the \"surroundings\" to put on a set to light it that way.",
+        command: &["sun"],
+        fields: &[
+            need(
+                "latitude",
+                Kind::Number,
+                "Degrees north of the equator; south is negative.",
+            ),
+            need(
+                "longitude",
+                Kind::Number,
+                "Degrees east of Greenwich; west is negative.",
+            ),
+            need("date", Kind::Text, "The day, as 2026-06-21."),
+            need("time", Kind::Text, "Clock time there, as 17:30."),
+            may(
+                "utc_offset",
+                Kind::Number,
+                "Hours the clock there is ahead of UTC: -7 for Los Angeles in summer. Default 0.",
+            ),
+        ],
+        writes: Writes::Nothing,
         size: &[],
     },
     Tool {

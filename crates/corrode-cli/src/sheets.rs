@@ -376,7 +376,14 @@ pub fn sheets(args: &SheetArgs) -> Result<SheetsMade, String> {
             data.tilt_deg = Some(report.camera.tilt_deg);
             rows.push((
                 "LENS".into(),
-                format!("{} MM", report.camera.focal_length_mm),
+                if report.camera.squeeze > 1.0 {
+                    format!(
+                        "{} MM, {}X ANAMORPHIC",
+                        report.camera.focal_length_mm, report.camera.squeeze
+                    )
+                } else {
+                    format!("{} MM", report.camera.focal_length_mm)
+                },
             ));
             rows.push((
                 "STOP".into(),
@@ -430,6 +437,13 @@ pub fn sheets(args: &SheetArgs) -> Result<SheetsMade, String> {
                     _ => String::new(),
                 };
                 rows.push(("MOVE".into(), format!("{kind}{amount}")));
+            }
+            if let Some(rig) = &shot.rig {
+                let kind = serde_json::to_value(rig.kind)
+                    .ok()
+                    .and_then(|kind| kind.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                rows.push(("RIG".into(), kind));
             }
             if let Some(exposure) = &report.exposure {
                 let mut light = format!("{:.0} LUX ON THE SUBJECT", exposure.incident_lux);
