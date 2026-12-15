@@ -1,5 +1,5 @@
 [package]
-name = "corrode"
+name = "corrode-cli"
 description = "3D previsualisation for film from the command line: shots, storyboards, animatics and a tool server for agents."
 version.workspace = true
 edition.workspace = true

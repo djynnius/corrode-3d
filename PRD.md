@@ -192,7 +192,7 @@ Corrode does not interpret images itself. It makes the agent's interpretation ex
 - P0 **GitHub Actions CI**: build and test on every push for Linux, macOS, Windows, Android and wasm; golden-image tests for both renderers.
 - P0 **Android APK built in CI** and attached to each release, signed with a key held in repository secrets.
 - P0 Tagged releases publish all binaries, the APK, the web build and checksums automatically.
-- P1 `cargo install corrode` and crates published to crates.io.
+- P1 `cargo install corrode-cli` and crates published to crates.io.
 
 ## 10. Quality targets
 

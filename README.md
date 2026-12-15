@@ -62,7 +62,7 @@ corrode-view film.json                       # watch it, and give notes
 corrode mcp                                  # serve all this to an agent
 ```
 
-![The six shots of the example](docs/guides/images/diner.jpg)
+![The six shots of the example](https://djynnius.github.io/corrode-3d/images/diner.jpg)
 
 ## Documentation
 
@@ -101,7 +101,7 @@ cargo apk build -p corrode-view --lib
 |---|---|
 | `crates/corrode-core` | Engine: scene, glTF and USD import, preview and reference renderers, EXR writer, time. No windowing. |
 | `crates/corrode-film` | Film layer: projects, sets and shots, the shot grammar and framing solver, queries, filmbacks, storyboard panels, shot lists, comparing with references. |
-| `crates/corrode-cli` | Package `corrode`: the `corrode` command and its tool server. Every command accepts `--json`. |
+| `crates/corrode-cli` | The `corrode` command and its tool server. Every command accepts `--json`. |
 | `crates/corrode-view` | Viewer and player for desktop, Android and the browser. |
 | `crates/corrode-3d` | The library for other programs, in Rust and JavaScript. |
 
@@ -117,7 +117,7 @@ an intended change to how things look, rewrite the stored pictures with
 ## The documentation site
 
 ```sh
-cargo run -p corrode -- docs-site --output target/docs-site
+cargo run -p corrode-cli -- docs-site --output target/docs-site
 mdbook build target/docs-site                # into target/docs-site/book
 ```
 
@@ -132,8 +132,8 @@ The tests check that every command line in the pages is one `corrode` takes.
 The release workflow builds every target, writes checksums and publishes a
 GitHub release.
 
-The crates are ready for crates.io but are not on it yet. `cargo package
---workspace` checks them all; `cargo publish --workspace` would publish them.
+The crates go to crates.io with `cargo publish --workspace`; add `--dry-run` to
+check them first. A version published there can never be replaced.
 
 To sign the Android APK with your own key, add two repository secrets:
 
@@ -146,4 +146,4 @@ properly signed build later.
 
 ## Licence
 
-[MIT](LICENSE).
+[MIT](https://github.com/djynnius/corrode-3d/blob/main/LICENSE).

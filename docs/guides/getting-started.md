@@ -21,7 +21,7 @@ Android there is the viewer alone, as an `.apk` on the
 To build it yourself instead, you need [Rust](https://rustup.rs) and a C linker:
 
 ```sh
-cargo install --git https://github.com/djynnius/corrode-3d corrode corrode-view
+cargo install --git https://github.com/djynnius/corrode-3d corrode-cli corrode-view
 ```
 
 Check that the machine can render:
