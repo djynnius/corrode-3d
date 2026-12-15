@@ -49,6 +49,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
           echo "CORRODE_REQUIRE_GPU=1" >> "$GITHUB_ENV"
+          # The software driver uses every core for one picture, so run the
+          # tests one at a time. A crash then also names the test at fault.
+          echo "RUST_TEST_THREADS=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p corrode-cli -- doctor
         continue-on-error: true
