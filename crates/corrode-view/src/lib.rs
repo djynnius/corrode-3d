@@ -1,20 +1,35 @@
 //! Viewer for Corrode 3D.
 //!
 //! One code path serves desktop, Android and the browser. It shows a scene
-//! through its first camera, or framed automatically if it has none. There
-//! are no controls yet.
+//! through its first camera, or framed automatically if it has none.
+//!
+//! Pressing R, clicking or tapping switches between the preview renderer
+//! and the reference renderer, which builds its picture up over a few
+//! seconds.
 
 use std::sync::Arc;
 
 use corrode_core::gpu::{self, Gpu};
 use corrode_core::render::{RenderSettings, Renderer, SceneGpu};
 use corrode_core::scene::{Scene, View};
+use corrode_core::trace::{Accumulation, TraceScene, TraceSettings, Tracer};
 use corrode_core::wgpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::Key;
 use winit::window::{Window, WindowId};
+
+/// Samples after which the reference renderer's picture is left as it is.
+const REFERENCE_SAMPLES: u32 = 2048;
+
+/// The reference renderer and the picture it is building up.
+struct Reference {
+    tracer: Tracer,
+    scene: TraceScene,
+    picture: Option<Accumulation>,
+}
 
 /// A window together with everything needed to draw into it.
 struct Canvas {
@@ -24,6 +39,8 @@ struct Canvas {
     gpu: Gpu,
     renderer: Renderer,
     uploaded: SceneGpu,
+    /// Present while the reference renderer is the one showing.
+    reference: Option<Reference>,
 }
 
 impl Canvas {
@@ -53,7 +70,30 @@ impl Canvas {
             gpu,
             renderer,
             uploaded,
+            reference: None,
         })
+    }
+
+    /// Switch between the preview and the reference renderer.
+    fn switch_renderer(&mut self, scene: &Scene) {
+        if self.reference.take().is_none() {
+            if !Tracer::supported(&self.gpu) {
+                log::warn!("this graphics device cannot run the reference renderer");
+                return;
+            }
+            let tracer = Tracer::new(&self.gpu);
+            match tracer.upload(scene) {
+                Ok(scene) => {
+                    self.reference = Some(Reference {
+                        tracer,
+                        scene,
+                        picture: None,
+                    });
+                }
+                Err(error) => log::warn!("the reference renderer cannot show this scene: {error}"),
+            }
+        }
+        self.window.request_redraw();
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -84,14 +124,46 @@ impl Canvas {
         let view = frame.texture.create_view(&Default::default());
         let (width, height) = (self.config.width, self.config.height);
         match view_of(scene, width as f32 / height as f32) {
-            Some(camera) => self.renderer.render(
-                &self.uploaded,
-                &camera,
-                &RenderSettings::default(),
-                &view,
-                width,
-                height,
-            ),
+            Some(camera) => match &mut self.reference {
+                Some(reference) => {
+                    // Start again whenever the window changes size.
+                    if reference
+                        .picture
+                        .as_ref()
+                        .is_none_or(|picture| picture.size() != (width, height))
+                    {
+                        reference.picture = reference.tracer.begin(width, height).ok();
+                    }
+                    match &mut reference.picture {
+                        Some(picture) => {
+                            if picture.samples() < REFERENCE_SAMPLES {
+                                reference.tracer.advance(
+                                    picture,
+                                    &reference.scene,
+                                    &camera,
+                                    &TraceSettings::default(),
+                                    1,
+                                );
+                                self.window.request_redraw();
+                            }
+                            self.renderer.develop(
+                                picture.average(),
+                                &RenderSettings::default(),
+                                &view,
+                            );
+                        }
+                        None => self.gpu.clear(&view, [0.0, 0.0, 0.0, 1.0]),
+                    }
+                }
+                None => self.renderer.render(
+                    &self.uploaded,
+                    &camera,
+                    &RenderSettings::default(),
+                    &view,
+                    width,
+                    height,
+                ),
+            },
             // Nothing to look at: show the empty background.
             None => {
                 let [r, g, b] = scene.environment.background.map(f64::from);
@@ -195,6 +267,29 @@ impl ApplicationHandler<Opened> for Viewer {
             WindowEvent::Resized(size) => {
                 if let Some(canvas) = &mut self.canvas {
                     canvas.resize(size);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && !event.repeat
+                    && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("r")) =>
+            {
+                if let Some(canvas) = &mut self.canvas {
+                    canvas.switch_renderer(&self.scene);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(canvas) = &mut self.canvas {
+                    canvas.switch_renderer(&self.scene);
+                }
+            }
+            WindowEvent::Touch(touch) if touch.phase == TouchPhase::Ended => {
+                if let Some(canvas) = &mut self.canvas {
+                    canvas.switch_renderer(&self.scene);
                 }
             }
             WindowEvent::RedrawRequested => {

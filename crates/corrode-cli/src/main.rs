@@ -8,6 +8,7 @@ mod doctor;
 mod film;
 mod filmbacks;
 mod inspect;
+mod reference;
 mod render;
 
 use std::path::PathBuf;
@@ -72,6 +73,59 @@ enum Command {
     Schema,
 }
 
+/// Which renderer makes the picture.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RendererArg {
+    /// Quick, with direct light and one shadow-casting sun.
+    Preview,
+    /// Path traced: light bouncing between surfaces, shadows from every
+    /// light, glowing surfaces that light the scene. Slower.
+    Reference,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ExrBitsArg {
+    #[value(name = "16")]
+    Half,
+    #[value(name = "32")]
+    Float,
+}
+
+/// Choices for the reference renderer.
+#[derive(clap::Args)]
+struct ReferenceArgs {
+    /// Which renderer makes the picture.
+    #[arg(long, value_enum, default_value_t = RendererArg::Preview, help_heading = "Reference renderer")]
+    renderer: RendererArg,
+
+    /// Paths of light to follow through each pixel. More gives less noise
+    /// and takes longer.
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=1_000_000), help_heading = "Reference renderer")]
+    samples: u32,
+
+    /// Times light may bounce between surfaces. 0 gives only light
+    /// straight from the lights.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(0..=64), help_heading = "Reference renderer")]
+    bounces: u32,
+
+    /// The same seed gives the same picture; another gives other noise.
+    #[arg(long, default_value_t = 0, help_heading = "Reference renderer")]
+    seed: u32,
+
+    /// Stop adding samples after this long and keep what there is.
+    #[arg(long, value_name = "SECONDS", value_parser = positive, help_heading = "Reference renderer")]
+    max_seconds: Option<f64>,
+
+    /// With an .exr output, also store depth, normals, base colour and
+    /// object and material numbers.
+    #[arg(long, help_heading = "Reference renderer")]
+    passes: bool,
+
+    /// Bits for each colour value in an .exr output.
+    #[arg(long, value_enum, default_value_t = ExrBitsArg::Half, help_heading = "Reference renderer")]
+    exr_bits: ExrBitsArg,
+}
+
 /// Choices about how a picture looks.
 #[derive(clap::Args)]
 struct LookArgs {
@@ -104,7 +158,8 @@ struct ShotArgs {
     #[arg(long, default_value_t = 0)]
     frame: u32,
 
-    /// Render the frame to this PNG file.
+    /// Render the frame to this file: a PNG, or with the reference
+    /// renderer an EXR holding scene light.
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -121,8 +176,16 @@ struct ShotArgs {
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=4096))]
     dof_samples: u32,
 
+    /// With the reference renderer, blur what moves while the shutter is
+    /// open.
+    #[arg(long, help_heading = "Reference renderer")]
+    motion_blur: bool,
+
     #[command(flatten)]
     look: LookArgs,
+
+    #[command(flatten)]
+    reference: ReferenceArgs,
 }
 
 #[derive(clap::Args)]
@@ -167,7 +230,8 @@ struct RenderArgs {
     #[arg(long, conflicts_with = "input")]
     demo: bool,
 
-    /// Where to write the picture, as a PNG file.
+    /// Where to write the picture: a PNG file, or with the reference
+    /// renderer an EXR file holding scene light.
     #[arg(short, long)]
     output: PathBuf,
 
@@ -246,6 +310,9 @@ struct RenderArgs {
     /// More gives smoother blur and takes longer.
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=4096), help_heading = "Camera")]
     dof_samples: u32,
+
+    #[command(flatten)]
+    reference: ReferenceArgs,
 }
 
 fn positive(text: &str) -> Result<f64, String> {

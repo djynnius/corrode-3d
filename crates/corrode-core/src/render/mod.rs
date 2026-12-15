@@ -122,6 +122,9 @@ pub enum RenderError {
     WrongOutputFormat(wgpu::TextureFormat),
     /// The finished picture could not be read back from the device.
     Readback(String),
+    /// The scene has more in it than the reference renderer can hold on
+    /// this graphics device.
+    SceneTooLarge { what: &'static str },
 }
 
 impl fmt::Display for RenderError {
@@ -135,6 +138,10 @@ impl fmt::Display for RenderError {
             Self::WrongOutputFormat(format) => write!(
                 f,
                 "this renderer outputs {format:?}, but pictures need {PICTURE_FORMAT:?}"
+            ),
+            Self::SceneTooLarge { what } => write!(
+                f,
+                "the scene has too many {what} for the reference renderer on this device"
             ),
             Self::Readback(reason) => {
                 write!(
@@ -150,14 +157,14 @@ impl std::error::Error for RenderError {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct LightUniform {
-    position: [f32; 3],
-    kind: u32,
-    direction: [f32; 3],
-    range: f32,
-    color: [f32; 3],
-    pad: f32,
-    cone: [f32; 4],
+pub(crate) struct LightUniform {
+    pub(crate) position: [f32; 3],
+    pub(crate) kind: u32,
+    pub(crate) direction: [f32; 3],
+    pub(crate) range: f32,
+    pub(crate) color: [f32; 3],
+    pub(crate) pad: f32,
+    pub(crate) cone: [f32; 4],
 }
 
 #[repr(C)]
@@ -324,6 +331,68 @@ pub struct Renderer {
     flat_normal: wgpu::TextureView,
 
     targets: Option<Targets>,
+}
+
+/// A scene's lights, placed in the world and ready for a shader.
+pub(crate) struct PackedLights {
+    pub(crate) lights: Vec<LightUniform>,
+    /// Lights left out because there were more than [`MAX_LIGHTS`].
+    pub(crate) dropped: usize,
+    /// The light that casts shadows in the preview renderer, and the way
+    /// it shines.
+    pub(crate) shadow_light: Option<(usize, Vec3)>,
+}
+
+pub(crate) fn pack_lights(scene: &Scene, world: &[Mat4]) -> PackedLights {
+    let mut lights = Vec::new();
+    let mut dropped = 0;
+    let mut shadow_light: Option<(usize, Vec3, f32)> = None;
+    for (node, matrix) in scene.nodes.iter().zip(world) {
+        let Some(light) = node.light.and_then(|index| scene.lights.get(index)) else {
+            continue;
+        };
+        if lights.len() == MAX_LIGHTS {
+            dropped += 1;
+            continue;
+        }
+        let direction = matrix
+            .transform_vector3(Vec3::NEG_Z)
+            .normalize_or(Vec3::NEG_Z);
+        let color = Vec3::from(color::acescg_from_rec709(light.color)) * light.intensity;
+        let (kind, range, cone) = match light.kind {
+            LightKind::Directional => {
+                // The brightest directional light casts the shadows.
+                let brightness = color.max_element();
+                if shadow_light.is_none_or(|(_, _, best)| brightness > best) {
+                    shadow_light = Some((lights.len(), direction, brightness));
+                }
+                (0, None, [0.0; 4])
+            }
+            LightKind::Point { range } => (1, range, [0.0; 4]),
+            LightKind::Spot {
+                range,
+                inner_cone,
+                outer_cone,
+            } => {
+                let scale = 1.0 / (inner_cone.cos() - outer_cone.cos()).max(1e-3);
+                (2, range, [scale, -outer_cone.cos() * scale, 0.0, 0.0])
+            }
+        };
+        lights.push(LightUniform {
+            position: matrix.transform_point3(Vec3::ZERO).to_array(),
+            kind,
+            direction: direction.to_array(),
+            range: range.unwrap_or(0.0),
+            color: color.to_array(),
+            pad: 0.0,
+            cone,
+        });
+    }
+    PackedLights {
+        lights,
+        dropped,
+        shadow_light: shadow_light.map(|(index, direction, _)| (index, direction)),
+    }
 }
 
 fn uniform_entry(
@@ -1010,51 +1079,11 @@ impl Renderer {
             }],
         });
 
-        // Lights, placed in the world.
-        let mut lights = Vec::new();
-        let mut lights_dropped = 0;
-        let mut shadow_light: Option<(usize, Vec3, f32)> = None;
-        for (node, matrix) in scene.nodes.iter().zip(&world) {
-            let Some(light) = node.light.and_then(|index| scene.lights.get(index)) else {
-                continue;
-            };
-            if lights.len() == MAX_LIGHTS {
-                lights_dropped += 1;
-                continue;
-            }
-            let direction = matrix
-                .transform_vector3(Vec3::NEG_Z)
-                .normalize_or(Vec3::NEG_Z);
-            let color = Vec3::from(color::acescg_from_rec709(light.color)) * light.intensity;
-            let (kind, range, cone) = match light.kind {
-                LightKind::Directional => {
-                    // The brightest directional light casts the shadows.
-                    let brightness = color.max_element();
-                    if shadow_light.is_none_or(|(_, _, best)| brightness > best) {
-                        shadow_light = Some((lights.len(), direction, brightness));
-                    }
-                    (0, None, [0.0; 4])
-                }
-                LightKind::Point { range } => (1, range, [0.0; 4]),
-                LightKind::Spot {
-                    range,
-                    inner_cone,
-                    outer_cone,
-                } => {
-                    let scale = 1.0 / (inner_cone.cos() - outer_cone.cos()).max(1e-3);
-                    (2, range, [scale, -outer_cone.cos() * scale, 0.0, 0.0])
-                }
-            };
-            lights.push(LightUniform {
-                position: matrix.transform_point3(Vec3::ZERO).to_array(),
-                kind,
-                direction: direction.to_array(),
-                range: range.unwrap_or(0.0),
-                color: color.to_array(),
-                pad: 0.0,
-                cone,
-            });
-        }
+        let PackedLights {
+            lights,
+            dropped: lights_dropped,
+            shadow_light,
+        } = pack_lights(scene, &world);
 
         let bounds = scene.bounds();
         SceneGpu {
@@ -1062,7 +1091,7 @@ impl Renderer {
             materials,
             objects,
             lights,
-            shadow_light: shadow_light.map(|(index, direction, _)| (index, direction)),
+            shadow_light,
             center: bounds.map_or(Vec3::ZERO, |bounds| bounds.center()),
             radius: bounds.map_or(1.0, |bounds| bounds.radius().max(1e-3)),
             environment: scene.environment,
@@ -1531,6 +1560,113 @@ impl Renderer {
             height,
         );
 
+        self.read_back(&texture, width, height, settings.display)
+    }
+
+    /// Turn scene light held in a texture into a picture for a display:
+    /// exposure, tone mapping and encoding, as for the preview renderer.
+    ///
+    /// `source` holds linear ACEScg, as [`crate::trace::Tracer`] makes.
+    pub fn develop(
+        &self,
+        source: &wgpu::TextureView,
+        settings: &RenderSettings,
+        target: &wgpu::TextureView,
+    ) {
+        self.queue.write_buffer(
+            &self.output_buffer,
+            0,
+            bytemuck::bytes_of(&self.output_uniform(settings)),
+        );
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corrode develop"),
+            layout: &self.output_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.output_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("corrode develop"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("corrode develop"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.output_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// As [`Renderer::develop`], to a picture in memory.
+    ///
+    /// The renderer must have been made with [`PICTURE_FORMAT`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn develop_frame(
+        &self,
+        source: &wgpu::TextureView,
+        settings: &RenderSettings,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RenderError> {
+        if self.output_format != PICTURE_FORMAT {
+            return Err(RenderError::WrongOutputFormat(self.output_format));
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("corrode picture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: PICTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.develop(source, settings, &texture.create_view(&Default::default()));
+        self.read_back(&texture, width, height, settings.display)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_back(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        display: Display,
+    ) -> Result<Frame, RenderError> {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
         // Rows in the copy must start on a multiple of 256 bytes.
         let row = width * 4;
         let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -1547,7 +1683,7 @@ impl Renderer {
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1590,7 +1726,7 @@ impl Renderer {
             width,
             height,
             rgba,
-            display: settings.display,
+            display,
         })
     }
 }

@@ -560,3 +560,223 @@ fn prints_the_schema() {
     assert_eq!(schema["title"], "Project");
     assert!(schema["properties"]["sequences"].is_object());
 }
+
+#[test]
+fn the_reference_renderer_gives_the_same_picture_for_the_same_seed() {
+    if !can_render() {
+        return;
+    }
+    let folder = scratch("reference");
+    let trace = |name: &str, seed: &str| {
+        let path = folder.join(name);
+        let output = corrode(&[
+            "render",
+            "--demo",
+            "-o",
+            path.to_str().unwrap(),
+            "--width",
+            "96",
+            "--height",
+            "54",
+            "--renderer",
+            "reference",
+            "--samples",
+            "8",
+            "--seed",
+            seed,
+            "--json",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        (json(&output), std::fs::read(path).unwrap())
+    };
+    let (report, first) = trace("a.png", "3");
+    assert_eq!(report["renderer"], "reference");
+    assert_eq!(report["reference"]["samples"], 8);
+    assert_eq!(report["reference"]["bounces"], 8);
+    assert_eq!(report["reference"]["seed"], 3);
+    assert_eq!(report["reference"]["shutter_steps"], 1);
+    assert!(report["reference"]["triangles"].as_u64().unwrap() > 100);
+    let frame = Frame::from_png(&first).unwrap();
+    assert_eq!((frame.width, frame.height), (96, 54));
+    // Something is in the picture: it is not all one colour.
+    let corner = frame.pixel(0, 0);
+    assert!((0..96).any(|x| frame.pixel(x, 30) != corner));
+
+    let (_, again) = trace("b.png", "3");
+    assert!(first == again, "the same seed should give the same file");
+    let (_, other) = trace("c.png", "4");
+    assert!(first != other, "another seed should give other noise");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn writes_scene_light_and_passes_as_exr() {
+    if !can_render() {
+        return;
+    }
+    let folder = scratch("exr");
+    let path = folder.join("demo.exr");
+    let render = |extra: &[&str]| {
+        let mut arguments = vec![
+            "render",
+            "--demo",
+            "-o",
+            path.to_str().unwrap(),
+            "--width",
+            "64",
+            "--height",
+            "36",
+            "--renderer",
+            "reference",
+            "--samples",
+            "4",
+            "--json",
+        ];
+        arguments.extend_from_slice(extra);
+        let output = corrode(&arguments);
+        assert!(output.status.success(), "{output:?}");
+        (json(&output), std::fs::read(&path).unwrap())
+    };
+    let (report, colour_only) = render(&[]);
+    // Every OpenEXR file starts with these four bytes.
+    assert_eq!(colour_only[..4], [0x76, 0x2f, 0x31, 0x01]);
+    assert_eq!(
+        report["reference"]["channels"],
+        serde_json::json!(["B", "G", "R"])
+    );
+    assert_eq!(
+        report["reference"]["color_space"],
+        "ACEScg (AP1 primaries, linear)"
+    );
+    let holds = |bytes: &[u8], text: &str| {
+        bytes
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    };
+    assert!(holds(&colour_only, "chromaticities"));
+    assert!(!holds(&colour_only, "id.object"));
+
+    let (report, with_passes) = render(&["--passes", "--exr-bits", "32"]);
+    let channels: Vec<&str> = report["reference"]["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|channel| channel.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        channels,
+        [
+            "B",
+            "G",
+            "N.X",
+            "N.Y",
+            "N.Z",
+            "R",
+            "Z",
+            "albedo.B",
+            "albedo.G",
+            "albedo.R",
+            "id.material",
+            "id.object"
+        ]
+    );
+    assert!(holds(&with_passes, "id.object"));
+    assert!(with_passes.len() > colour_only.len());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn reference_options_that_do_not_go_together_are_refused() {
+    let refused = |arguments: &[&str], expected: &str| {
+        let output = corrode(arguments);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr).into_owned()
+            + &String::from_utf8_lossy(&output.stdout);
+        assert!(message.contains(expected), "{message}");
+    };
+    refused(
+        &["render", "--demo", "-o", "picture.exr"],
+        "--renderer reference",
+    );
+    refused(
+        &[
+            "render",
+            "--demo",
+            "-o",
+            "picture.png",
+            "--renderer",
+            "reference",
+            "--passes",
+        ],
+        ".exr",
+    );
+    let project = example_project("refused", |_| {});
+    refused(
+        &[
+            "shot",
+            project.to_str().unwrap(),
+            "1A",
+            "-o",
+            "picture.png",
+            "--motion-blur",
+        ],
+        "--renderer reference",
+    );
+    std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn traces_a_shot_with_and_without_motion_blur() {
+    if !can_render() {
+        return;
+    }
+    let project = example_project("traced-shot", |_| {});
+    let folder = project.parent().unwrap().to_owned();
+    // In shot 1A someone walks across the picture.
+    let trace = |name: &str, samples: &str, extra: &[&str]| {
+        let path = folder.join(name);
+        let mut arguments = vec![
+            "shot",
+            project.to_str().unwrap(),
+            "1A",
+            "--frame",
+            "30",
+            "-o",
+            path.to_str().unwrap(),
+            "--height",
+            "54",
+            "--renderer",
+            "reference",
+            "--samples",
+            samples,
+            "--json",
+        ];
+        arguments.extend_from_slice(extra);
+        let output = corrode(&arguments);
+        assert!(output.status.success(), "{output:?}");
+        let frame = Frame::from_png(&std::fs::read(path).unwrap()).unwrap();
+        (json(&output), frame)
+    };
+    let (report, still) = trace("still.png", "32", &[]);
+    assert_eq!(report["picture"]["renderer"], "reference");
+    assert_eq!(report["picture"]["reference"]["shutter_steps"], 1);
+    assert_eq!(report["picture"]["reference"]["samples"], 32);
+    let (report, blurred) = trace("blurred.png", "32", &["--motion-blur"]);
+    assert_eq!(report["picture"]["reference"]["shutter_steps"], 16);
+    assert_eq!(report["picture"]["reference"]["samples"], 32);
+    assert_eq!((still.width, still.height), (blurred.width, blurred.height));
+    assert!(still.rgba != blurred.rgba);
+
+    // Out of time: what there is so far is kept, and the report says so.
+    let (report, _) = trace("hurried.png", "100000", &["--max-seconds", "0.001"]);
+    let reference = &report["picture"]["reference"];
+    assert_eq!(reference["samples_asked"], 100_000);
+    assert!(reference["samples"].as_u64().unwrap() < 100_000);
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("time ran out")
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}

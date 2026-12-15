@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::doctor::Adapter;
 use crate::inspect::{self, Stats};
+use crate::reference::{self, ReferenceUsed};
 use crate::{DisplayArg, RenderArgs, Report, ToneMappingArg};
 
 #[derive(Serialize)]
@@ -88,7 +89,11 @@ pub struct Rendered {
     tone_mapping: &'static str,
     display: &'static str,
     adapter: Adapter,
-    /// Samples taken per pixel to smooth edges.
+    /// `preview` or `reference`.
+    renderer: &'static str,
+    /// What the reference renderer did, when it made the picture.
+    reference: Option<ReferenceUsed>,
+    /// Samples taken per pixel to smooth edges by the preview renderer.
     samples_per_pixel: u32,
     stats: Stats,
     seconds: Seconds,
@@ -310,6 +315,7 @@ fn set_up_lens(
 }
 
 pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
+    let use_reference = reference::wanted(&args.reference, &args.output)?;
     let started = Instant::now();
     let (mut scene, mut warnings) = match &args.input {
         Some(input) => {
@@ -382,21 +388,43 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
         lens_samples: args.dof_samples,
     };
     let started = Instant::now();
-    let frame = renderer
-        .render_frame(&uploaded, &view, &settings, args.width, args.height)
-        .map_err(|error| error.to_string())?;
+    let traced = if use_reference {
+        Some(reference::render(
+            &gpu,
+            &renderer,
+            std::slice::from_ref(&scene),
+            &[(0, view)],
+            &args.reference,
+            &settings,
+            (args.width, args.height),
+            &args.output,
+            &mut warnings,
+        )?)
+    } else {
+        None
+    };
+    let frame = match &traced {
+        Some(_) => None,
+        None => Some(
+            renderer
+                .render_frame(&uploaded, &view, &settings, args.width, args.height)
+                .map_err(|error| error.to_string())?,
+        ),
+    };
     let render = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
-    let png = frame.to_png().map_err(|error| error.to_string())?;
-    std::fs::write(&args.output, png)
-        .map_err(|error| format!("could not write {}: {error}", args.output.display()))?;
+    if let Some(frame) = &frame {
+        let png = frame.to_png().map_err(|error| error.to_string())?;
+        std::fs::write(&args.output, png)
+            .map_err(|error| format!("could not write {}: {error}", args.output.display()))?;
+    }
     let write = started.elapsed().as_secs_f64();
 
     Ok(Rendered {
         output: args.output.display().to_string(),
-        width: frame.width,
-        height: frame.height,
+        width: args.width,
+        height: args.height,
         camera,
         exposure: ExposureUsed {
             mode: if exposure.is_some() {
@@ -420,6 +448,12 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
             DisplayArg::Rec709 => "rec709",
         },
         adapter: gpu.summary().into(),
+        renderer: if use_reference {
+            "reference"
+        } else {
+            "preview"
+        },
+        reference: traced,
         samples_per_pixel: renderer.sample_count(),
         stats: inspect::stats(&scene),
         seconds: Seconds {

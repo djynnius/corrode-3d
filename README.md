@@ -4,13 +4,17 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 3, shots.** Corrode takes a project file that describes
-sets and shots in film terms ("medium close-up of MARA over JOE's shoulder,
-push in 40 cm"), works out exact cameras, answers questions about each shot
-without rendering it, and renders stills and an animatic. Rendering runs from
-the command line with no display needed, through a real camera: filmback,
-lens, depth of field, exposure from stop, shutter and ISO, and ACES colour.
-The viewer shows a scene but has no controls yet.
+**Status: milestone 4, reference renderer.** Corrode takes a project file
+that describes sets and shots in film terms ("medium close-up of MARA over
+JOE's shoulder, push in 40 cm"), works out exact cameras, answers questions
+about each shot without rendering it, and renders stills and an animatic.
+There are two renderers that share one camera, one set of lights and one
+colour pipeline: a quick preview, and a path-traced reference for pictures
+that must be right, which also writes EXR files with render passes.
+Rendering runs from the command line with no display needed, through a real
+camera: filmback, lens, depth of field, exposure from stop, shutter and ISO,
+and ACES colour. The viewer shows a scene and switches between the two
+renderers, but has no other controls yet.
 
 ## Install
 
@@ -143,27 +147,84 @@ exposure value that were used.
 Add `--json` to any command for output that a program or agent can read. On
 failure the JSON is `{"error": "..."}` and the exit code is 1.
 
-### What the renderer does today
+### The reference renderer
 
-- Metallic-roughness materials with base colour, metallic-roughness, normal,
-  occlusion and emissive textures; alpha masking and blending.
+```sh
+corrode render scene.glb -o still.png --renderer reference --samples 512
+corrode render scene.glb -o still.exr --renderer reference --passes
+corrode shot film.json 1A -o 1A.png --renderer reference --motion-blur
+```
+
+`--renderer reference` path traces the picture. It shows what the preview
+leaves out: light bouncing between surfaces, shadows from every light,
+glowing surfaces lighting the scene as area lights do, and reflections of
+the scene in itself. Depth of field comes from the same lens. On direct
+light the two renderers agree to within a few percent, which is tested.
+
+- `--samples` is the number of paths of light through each pixel (256 by
+  default): more is less noisy and slower. `--max-seconds` stops early and
+  keeps what there is; the report says how many samples were reached.
+- `--bounces` limits how many times light bounces (8 by default; 0 is
+  direct light only).
+- `--seed`: the same scene, seed and sample count give the same picture,
+  byte for byte, on the same graphics device.
+- `--motion-blur`, for `shot`, blurs whatever moves while the shutter is
+  open, camera included, using the project's shutter angle.
+- An output ending in `.exr` holds scene light instead of a display picture:
+  linear ACEScg, as exposed by the camera and before any tone curve, as
+  16-bit floats (`--exr-bits 32` for 32-bit), with the colour space
+  recorded in the file. `--passes` adds depth along the camera's axis in
+  metres (`Z`, 1e10 where there is nothing), normals in the world (`N.X`,
+  `N.Y`, `N.Z`), base colour (`albedo.R`, `.G`, `.B`) and the numbers of the
+  object and material seen (`id.object`, `id.material`, -1 for nothing).
+
+In the viewer, press R, click or tap to switch renderers; the reference
+picture builds up while you watch.
+
+It runs in an ordinary fragment shader with the scene held in textures, so
+it needs nothing a browser or a phone does not have, and uses no ray tracing
+hardware.
+
+### What the renderers do today
+
+Both:
+
+- Metallic-roughness materials with base colour, metallic-roughness, normal
+  and emissive textures; alpha masking and blending.
 - Directional, point and spot lights in lux and candela, as glTF defines them.
-- Shadows from the brightest directional light.
-- A soft sky standing in for image-based lighting.
 - Lighting worked out in ACEScg; the full ACES 1.3 output transform (RRT and
   ODT) for sRGB and Rec.709 displays, checked against OpenColorIO to within
   one 8-bit step. Khronos PBR Neutral is there as an alternative.
-- Depth of field from a thin lens, rendered by averaging views from across
-  the lens opening; blur size is tested against the lens formula.
+- Depth of field from a thin lens; blur size is tested against the lens
+  formula.
 - Exposure by ISO 12232 saturation-based sensitivity.
-- 4x multisampling.
+
+Preview only: shadows from the brightest directional light alone, a soft sky
+standing in for light from the surroundings, occlusion textures, 4x
+multisampling.
+
+Reference only: light bounced between surfaces, shadows from every light,
+light from glowing surfaces (checked against the calculated light under a
+glowing panel to within 1%), the sky and ground lighting the scene with
+proper shadowing, motion blur, EXR output and passes.
 
 Not yet: poses for figures (they only stand), following a moving subject
-with the solver, white balance, shot sheets and plan views, named camera models (give the sensor size instead), anamorphic
-lenses, focus breathing and lens distortion, motion blur, area lights, HDR
-(PQ) and P3 displays, auto-exposure, animation and skinning (files show their rest pose), image-based
-lighting, shadows from point and spot lights, and any glTF extension beyond
+with the solver, white balance, shot sheets and plan views, named camera
+models (give the sensor size instead), anamorphic lenses, focus breathing
+and lens distortion, HDR (PQ) and P3 displays, auto-exposure, animation and
+skinning (files show their rest pose), image-based lighting, shadows from
+point and spot lights in the preview, and any glTF extension beyond
 `KHR_lights_punctual` and `KHR_materials_emissive_strength`.
+
+Known limits of the reference renderer: there is no denoiser, so bright
+reflections off metal onto other surfaces stay grainy for a long time;
+every surface is treated as two-sided; textures always repeat, and all of a
+scene's images are resized to one size; passes are taken through the middle
+of each pixel, without smoothing; motion blur is for `shot` only, and the
+animatic uses the preview renderer; per-light passes and motion vectors are
+not written. It has been timed only on a software graphics device (about
+0.4 s a sample at 1920x1080), and the viewer's switch has not yet been tried
+on a real screen.
 
 ## Build from source
 
@@ -186,7 +247,7 @@ cargo apk build -p corrode-view --lib
 
 | Crate | Purpose |
 |---|---|
-| `crates/corrode-core` | Engine: scene, glTF import, preview renderer, time. No windowing. |
+| `crates/corrode-core` | Engine: scene, glTF import, preview and reference renderers, EXR writer, time. No windowing. |
 | `crates/corrode-film` | Film layer: projects, sets and shots, the shot grammar and framing solver, queries, filmbacks. |
 | `crates/corrode-cli` | The `corrode` command. Every command accepts `--json`. |
 | `crates/corrode-view` | Viewer for desktop, Android and the browser. |

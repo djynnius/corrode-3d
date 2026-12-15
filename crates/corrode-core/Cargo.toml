@@ -11,6 +11,7 @@ repository.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 gltf = { version = "1.4", features = ["KHR_lights_punctual", "KHR_materials_emissive_strength"] }
+miniz_oxide = "0.8"
 png = "0.18"
 wgpu.workspace = true
 

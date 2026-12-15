@@ -17,7 +17,11 @@ use corrode_film::stage::{self, Stage};
 use serde::Serialize;
 
 use crate::doctor::Adapter;
+use crate::reference::{self, ReferenceUsed};
 use crate::{AnimaticArgs, DisplayArg, LookArgs, Report, ShotArgs, ToneMappingArg};
+
+/// Moments across the open shutter that are traced for motion blur.
+const SHUTTER_STEPS: usize = 16;
 
 /// A graphics device and a renderer that makes pictures in memory.
 struct Studio {
@@ -275,7 +279,12 @@ struct PictureMade {
     output: String,
     width: u32,
     height: u32,
-    /// Views averaged for depth of field; 1 when everything is sharp.
+    /// `preview` or `reference`.
+    renderer: &'static str,
+    /// What the reference renderer did, when it made the picture.
+    reference: Option<ReferenceUsed>,
+    /// Views averaged for depth of field by the preview renderer; 1 when
+    /// everything is sharp.
     lens_samples: u32,
     adapter: Adapter,
     seconds: f64,
@@ -392,7 +401,10 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
     let (stage, camera) = stages.open(&entry)?;
     stage.pose(entry.shot, f64::from(args.frame));
     let report = query::report(&project, &entry, stage, &camera, args.frame);
-    let warnings = stage.warnings.clone();
+    let mut warnings = stage.warnings.clone();
+    if args.motion_blur && args.reference.renderer != crate::RendererArg::Reference {
+        return Err("--motion-blur needs the reference renderer: add --renderer reference".into());
+    }
 
     let picture = match &args.output {
         Some(output) => {
@@ -405,23 +417,69 @@ pub fn shot(args: &ShotArgs) -> Result<ShotResult, String> {
             let exposure = query::exposure_settings(&project, entry.shot)
                 .map_or(Exposure::Relative, Exposure::Physical);
             let settings = settings(&args.look, exposure, args.dof_samples);
-            let uploaded = studio.renderer.upload(&stage.scene);
-            let frame = studio
-                .renderer
-                .render_frame(&uploaded, &view, &settings, width, height)
-                .map_err(|error| error.to_string())?;
-            let png = frame.to_png().map_err(|error| error.to_string())?;
-            std::fs::write(output, png)
-                .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+            let traced = if reference::wanted(&args.reference, output)? {
+                // Moments across the time the shutter is open, each with
+                // the set and the camera as they are then.
+                let moving = stage::moves_objects(entry.shot);
+                let count = if args.motion_blur && (moving || camera.moves(entry.shot)) {
+                    SHUTTER_STEPS
+                } else {
+                    1
+                };
+                let open = project.camera.shutter_angle / 360.0;
+                let mut scenes = Vec::new();
+                let mut steps = Vec::new();
+                for step in 0..count {
+                    let time = f64::from(args.frame)
+                        + open * (f64::from(step as u32) + 0.5) / f64::from(count as u32)
+                        - if count > 1 { 0.0 } else { open * 0.5 };
+                    if moving || scenes.is_empty() {
+                        stage.pose(entry.shot, time);
+                        scenes.push(stage.scene.clone());
+                    }
+                    let state = camera.at(&project, entry.shot, stage, time);
+                    steps.push((scenes.len() - 1, state.view(&gate)));
+                }
+                stage.pose(entry.shot, f64::from(args.frame));
+                Some(reference::render(
+                    &studio.gpu,
+                    &studio.renderer,
+                    &scenes,
+                    &steps,
+                    &args.reference,
+                    &settings,
+                    (width, height),
+                    output,
+                    &mut warnings,
+                )?)
+            } else {
+                let uploaded = studio.renderer.upload(&stage.scene);
+                let frame = studio
+                    .renderer
+                    .render_frame(&uploaded, &view, &settings, width, height)
+                    .map_err(|error| error.to_string())?;
+                let png = frame.to_png().map_err(|error| error.to_string())?;
+                std::fs::write(output, png)
+                    .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+                None
+            };
             Some(PictureMade {
                 output: output.display().to_string(),
                 width,
                 height,
-                lens_samples: if view.lens.is_some() {
+                renderer: if traced.is_some() {
+                    "reference"
+                } else {
+                    "preview"
+                },
+                lens_samples: if traced.is_some() {
+                    1
+                } else if view.lens.is_some() {
                     args.dof_samples
                 } else {
                     1
                 },
+                reference: traced,
                 adapter: studio.gpu.summary().into(),
                 seconds: started.elapsed().as_secs_f64(),
             })

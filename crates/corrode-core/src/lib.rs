@@ -7,8 +7,10 @@
 //! right-handed with Y up, and cameras and lights look along their own
 //! negative Z axis. These match glTF.
 
+pub mod bvh;
 pub mod camera;
 pub mod color;
+pub mod exr;
 pub mod frame;
 pub mod gltf_import;
 pub mod gpu;
@@ -16,6 +18,7 @@ pub mod render;
 pub mod scene;
 pub mod shapes;
 pub mod time;
+pub mod trace;
 
 pub use glam;
 pub use wgpu;
