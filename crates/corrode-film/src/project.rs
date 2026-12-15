@@ -136,7 +136,7 @@ pub struct Set {
 /// Soft light from all around, and what shows behind everything. Colours
 /// are linear red, green and blue, in candela per square metre when lights
 /// have real strengths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Surroundings {
     /// Light arriving from straight above.
@@ -148,6 +148,121 @@ pub struct Surroundings {
     /// What the camera sees where there is nothing.
     #[serde(default)]
     pub background: Option<[f32; 3]>,
+    /// Daylight: a sun where it would be, as strong and as warm as it
+    /// would be under a clear sky, and a sky to match unless `sky` and
+    /// `ground` are given. It is in real units, so the camera needs an
+    /// `iso` and a `t_stop`.
+    #[serde(default)]
+    pub sun: Option<SunSpec>,
+}
+
+/// Where the sun is: either worked out from a place, date and time, or
+/// given as a direction.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SunSpec {
+    /// Degrees north of the equator; south is negative.
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    /// Degrees east of Greenwich; west is negative.
+    #[serde(default)]
+    pub longitude: Option<f64>,
+    /// The day, as `2026-06-21`.
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Clock time there, as `17:30`.
+    #[serde(default)]
+    pub time: Option<String>,
+    /// Hours the clock there is ahead of UTC: 1 for Paris in winter, -7
+    /// for Los Angeles in summer.
+    #[serde(default)]
+    pub utc_offset: f64,
+    /// Instead of a place and time: degrees clockwise from north.
+    #[serde(default)]
+    pub azimuth_deg: Option<f64>,
+    /// Instead of a place and time: degrees above the horizon.
+    #[serde(default)]
+    pub elevation_deg: Option<f64>,
+    /// Which way north is on the set: degrees clockwise, seen from above,
+    /// from the -Z axis. At 0, north is -Z and east is +X.
+    #[serde(default)]
+    pub north_deg: f64,
+}
+
+impl SunSpec {
+    /// Where the sun is in the sky.
+    pub fn position(&self) -> Result<corrode_core::sun::SunPosition, String> {
+        use corrode_core::sun::{self, SunPosition};
+        let by_place = [
+            self.latitude.is_some(),
+            self.longitude.is_some(),
+            self.date.is_some(),
+            self.time.is_some(),
+        ];
+        match (self.azimuth_deg, self.elevation_deg) {
+            (Some(azimuth_deg), Some(elevation_deg)) => {
+                if by_place.contains(&true) {
+                    return Err(
+                        "give a place, date and time, or an azimuth and elevation, not both".into(),
+                    );
+                }
+                if !(-90.0..=90.0).contains(&elevation_deg) || !azimuth_deg.is_finite() {
+                    return Err("elevation_deg: must be from -90 to 90".into());
+                }
+                return Ok(SunPosition {
+                    azimuth_deg: azimuth_deg.rem_euclid(360.0),
+                    elevation_deg,
+                });
+            }
+            (None, None) => {}
+            _ => return Err("give both \"azimuth_deg\" and \"elevation_deg\"".into()),
+        }
+        let (Some(latitude), Some(longitude), Some(date), Some(time)) =
+            (self.latitude, self.longitude, &self.date, &self.time)
+        else {
+            return Err(
+                "needs \"latitude\", \"longitude\", \"date\" and \"time\", or \"azimuth_deg\" \
+                 and \"elevation_deg\""
+                    .into(),
+            );
+        };
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+            return Err("latitude is from -90 to 90 and longitude from -180 to 180".into());
+        }
+        if !(-14.0..=14.0).contains(&self.utc_offset) {
+            return Err("utc_offset: must be from -14 to 14 hours".into());
+        }
+        let parts = |text: &str, by: char| -> Option<Vec<u32>> {
+            text.split(by)
+                .map(|part| part.trim().parse().ok())
+                .collect()
+        };
+        let (year, month, day) = match parts(date, '-').as_deref() {
+            Some(&[year, month, day])
+                if (1..=12).contains(&month) && (1..=31).contains(&day) && year >= 1 =>
+            {
+                (year as i32, month, day)
+            }
+            _ => return Err(format!("date: \"{date}\" should be like 2026-06-21")),
+        };
+        let hours = match parts(time, ':').as_deref() {
+            Some(&[hour, minute]) if hour < 24 && minute < 60 => {
+                f64::from(hour) + f64::from(minute) / 60.0
+            }
+            Some(&[hour, minute, second]) if hour < 24 && minute < 60 && second < 60 => {
+                f64::from(hour) + f64::from(minute) / 60.0 + f64::from(second) / 3600.0
+            }
+            _ => return Err(format!("time: \"{time}\" should be like 17:30")),
+        };
+        Ok(sun::position(
+            latitude,
+            longitude,
+            year,
+            month,
+            day,
+            hours - self.utc_offset,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -786,6 +901,23 @@ impl Project {
                     problems.push(format!("{place}: {problem}"));
                 }
             }
+            if let Some(sun) = &set.surroundings.sun {
+                let place = format!("sets.{name}.surroundings.sun");
+                if let Err(problem) = sun.position() {
+                    problems.push(format!("{place}: {problem}"));
+                }
+                if set.lights.iter().any(|light| light.id == "sun") {
+                    problems.push(format!(
+                        "{place}: the set already has a light called \"sun\"; rename that one"
+                    ));
+                }
+                if self.camera.iso.is_none() || self.camera.t_stop.is_none() {
+                    problems.push(format!(
+                        "{place}: daylight is in real units, so \"camera\" needs an \"iso\" and a \
+                         \"t_stop\" to expose for it"
+                    ));
+                }
+            }
         }
 
         problems.extend(Reference::problems(&self.references));
@@ -1317,5 +1449,128 @@ mod tests {
                 "wanted {expected:?} in {problems}"
             );
         }
+    }
+
+    #[test]
+    fn daylight_puts_a_sun_where_it_would_be() {
+        let mut value: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+        value["camera"]["iso"] = 800.into();
+        value["camera"]["t_stop"] = 8.into();
+        // Greenwich, midsummer, mid-afternoon by the clock (BST).
+        value["sets"]["diner"]["surroundings"] = serde_json::json!({
+            "sun": {
+                "latitude": 51.48, "longitude": 0.0,
+                "date": "2026-06-21", "time": "16:00", "utc_offset": 1,
+            }
+        });
+        let project = Project::from_json(&value.to_string()).unwrap();
+        let sun = project.sets["diner"].surroundings.sun.as_ref().unwrap();
+        let at = sun.position().unwrap();
+        // In the south-west, well up.
+        assert!(at.azimuth_deg > 235.0 && at.azimuth_deg < 255.0, "{at:?}");
+        assert!(at.elevation_deg > 40.0 && at.elevation_deg < 50.0, "{at:?}");
+
+        let stage = Stage::build(&project.sets["diner"], Path::new(".")).unwrap();
+        let light = stage.lights.iter().find(|light| light.id == "sun").unwrap();
+        assert_eq!(light.kind, LightType::Sun);
+        assert!(light.intensity > 80_000.0 && light.intensity < 100_000.0);
+        // It shines down, towards the north-east: -Z is north, +X east.
+        let way = light.direction;
+        assert!(way.y < -0.6 && way.x > 0.3 && way.z < -0.1, "{way}");
+        // The sky is blue and bright, the ground lit by sun and sky.
+        let around = stage.scene.environment;
+        assert!(around.sky[2] > around.sky[0] * 1.5, "{around:?}");
+        assert!(
+            around.sky[1] > 2000.0 && around.ground[1] > 3000.0,
+            "{around:?}"
+        );
+        assert_eq!(around.background, around.sky);
+        // The set's own lights are still there, and no default was added.
+        assert_eq!(stage.lights.len(), 4);
+        assert!(stage.warnings.is_empty(), "{:?}", stage.warnings);
+
+        // Turning the set turns the sun with it; a direction can be given
+        // outright; a sky that is given is kept.
+        value["sets"]["diner"]["surroundings"] = serde_json::json!({
+            "sun": { "azimuth_deg": 90, "elevation_deg": 30, "north_deg": 90 },
+            "sky": [1, 2, 3],
+        });
+        let project = Project::from_json(&value.to_string()).unwrap();
+        let stage = Stage::build(&project.sets["diner"], Path::new(".")).unwrap();
+        let way = stage
+            .lights
+            .iter()
+            .find(|light| light.id == "sun")
+            .unwrap()
+            .direction;
+        assert!(
+            (way - corrode_core::glam::Vec3::new(0.0, -0.5, -0.866)).length() < 1e-3,
+            "{way}"
+        );
+        assert_eq!(stage.scene.environment.sky, [1.0, 2.0, 3.0]);
+
+        // At night there is no sun, only what is left of the sky.
+        value["sets"]["diner"]["surroundings"] =
+            serde_json::json!({ "sun": { "azimuth_deg": 0, "elevation_deg": -4 } });
+        let project = Project::from_json(&value.to_string()).unwrap();
+        let stage = Stage::build(&project.sets["diner"], Path::new(".")).unwrap();
+        assert!(stage.lights.iter().all(|light| light.id != "sun"));
+        assert!(stage.warnings[0].contains("4.0 degrees below the horizon"));
+        assert!(stage.scene.environment.sky[1] < 20.0);
+    }
+
+    #[test]
+    fn daylight_that_cannot_be_worked_out_is_refused() {
+        let with = |sun: serde_json::Value, iso: bool| {
+            let mut value: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+            if !iso {
+                value["camera"]["iso"] = serde_json::Value::Null;
+            }
+            value["sets"]["diner"]["surroundings"] = serde_json::json!({ "sun": sun });
+            Project::from_json(&value.to_string())
+                .unwrap_err()
+                .join("\n")
+        };
+        let place = serde_json::json!({
+            "latitude": 40.7, "longitude": -74.0, "date": "2026-03-01", "time": "09:15",
+        });
+        // The place and time above, with one thing changed.
+        let but = |key: &str, value: serde_json::Value| {
+            let mut sun = place.clone();
+            sun[key] = value;
+            sun
+        };
+        for (sun, expected) in [
+            (
+                serde_json::json!({}),
+                "needs \"latitude\", \"longitude\", \"date\" and \"time\"",
+            ),
+            (serde_json::json!({ "azimuth_deg": 10 }), "give both"),
+            (
+                but("date", "1 March".into()),
+                "date: \"1 March\" should be like 2026-06-21",
+            ),
+            (
+                but("time", "9.15".into()),
+                "time: \"9.15\" should be like 17:30",
+            ),
+            (but("time", "25:00".into()), "should be like 17:30"),
+            (but("latitude", 140.into()), "latitude is from -90 to 90"),
+            (
+                serde_json::json!({
+                    "azimuth_deg": 1, "elevation_deg": 2, "date": "2026-03-01",
+                }),
+                "not both",
+            ),
+        ] {
+            let problems = with(sun, true);
+            assert!(
+                problems.contains(expected),
+                "wanted {expected:?} in {problems}"
+            );
+            assert!(problems.contains("sets.diner.surroundings.sun: "));
+        }
+        // Real light needs a camera set for it.
+        assert!(with(place, false).contains("needs an \"iso\" and a \"t_stop\""));
     }
 }

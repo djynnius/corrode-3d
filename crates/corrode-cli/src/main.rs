@@ -107,6 +107,9 @@ enum Command {
     /// stands on the set. Leave "lens_mm" out to have it found.
     #[command(name = "match", verbatim_doc_comment)]
     Match(MatchArgs),
+    /// Say where the sun is for a place, date and time, and how strong
+    /// daylight is then
+    Sun(SunArgs),
     /// Draw a set from above, with its lights and its shots' cameras
     Plan(PlanArgs),
     /// Make a page for each shot: a still, its lens, stop, focus, camera
@@ -274,6 +277,25 @@ enum SideArg {
     Front,
     /// From the right-hand side, as an elevation.
     Side,
+}
+
+#[derive(clap::Args)]
+struct SunArgs {
+    /// Degrees north of the equator; south is negative
+    #[arg(long, allow_negative_numbers = true)]
+    latitude: f64,
+    /// Degrees east of Greenwich; west is negative
+    #[arg(long, allow_negative_numbers = true)]
+    longitude: f64,
+    /// The day, as 2026-06-21
+    #[arg(long)]
+    date: String,
+    /// Clock time there, as 17:30
+    #[arg(long)]
+    time: String,
+    /// Hours the clock there is ahead of UTC
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    utc_offset: f64,
 }
 
 #[derive(clap::Args)]
@@ -773,6 +795,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Frames(args) => done(refs::frames(&args)),
         Command::Compare(args) => done(refs::compare(*args)),
         Command::Match(args) => done(matchcam::run(&args)),
+        Command::Sun(args) => done(sheets::sun(&args)),
         Command::Plan(args) => done(sheets::plan(&args)),
         Command::Sheet(args) => done(sheets::sheets(&args)),
         Command::Mcp => Err("the tool server cannot be started from within itself".into()),

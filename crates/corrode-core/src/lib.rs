@@ -17,6 +17,7 @@ pub mod gpu;
 pub mod render;
 pub mod scene;
 pub mod shapes;
+pub mod sun;
 pub mod time;
 pub mod trace;
 

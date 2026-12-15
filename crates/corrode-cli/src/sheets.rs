@@ -546,6 +546,72 @@ pub fn sheets(args: &SheetArgs) -> Result<SheetsMade, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct SunFound {
+    /// Degrees clockwise from north.
+    azimuth_deg: f64,
+    /// Degrees above the horizon.
+    elevation_deg: f64,
+    /// Light from the sun on a surface facing it.
+    sun_lux: f64,
+    /// Light from the sky on level ground.
+    sky_lux: f64,
+    /// Linear Rec.709, with a luminance of 1.
+    sun_color: [f32; 3],
+    /// What to put in a set's surroundings for this daylight.
+    surroundings: serde_json::Value,
+}
+
+impl Report for SunFound {
+    fn print_text(&self) {
+        if self.elevation_deg <= -0.8 {
+            println!(
+                "The sun is {:.1} degrees below the horizon, bearing {:.1}. The sky gives {:.1} lux.",
+                -self.elevation_deg, self.azimuth_deg, self.sky_lux
+            );
+        } else {
+            println!(
+                "The sun is {:.1} degrees up, bearing {:.1} degrees from north. It gives {:.0} lux, \
+                 and the sky {:.0} more on level ground.",
+                self.elevation_deg, self.azimuth_deg, self.sun_lux, self.sky_lux
+            );
+        }
+    }
+}
+
+pub fn sun(args: &crate::SunArgs) -> Result<SunFound, String> {
+    let spec = corrode_film::project::SunSpec {
+        latitude: Some(args.latitude),
+        longitude: Some(args.longitude),
+        date: Some(args.date.clone()),
+        time: Some(args.time.clone()),
+        utc_offset: args.utc_offset,
+        ..Default::default()
+    };
+    let at = spec.position()?;
+    let daylight = corrode_core::sun::clear_sky(at.elevation_deg);
+    let round = |value: f64, places: i32| {
+        let scale = 10_f64.powi(places);
+        (value * scale).round() / scale
+    };
+    Ok(SunFound {
+        azimuth_deg: round(at.azimuth_deg, 2),
+        elevation_deg: round(at.elevation_deg, 2),
+        sun_lux: round(daylight.sun_lux, 0),
+        sky_lux: round(daylight.sky_lux, 1),
+        sun_color: daylight.sun_color,
+        surroundings: serde_json::json!({ "sun": {
+            "latitude": args.latitude,
+            "longitude": args.longitude,
+            "date": args.date,
+            "time": args.time,
+            "utc_offset": args.utc_offset,
+        }}),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

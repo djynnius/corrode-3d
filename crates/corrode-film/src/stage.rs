@@ -325,7 +325,9 @@ impl Stage {
         for light in &set.lights {
             stage.add_light(light);
         }
-        if set.lights.is_empty() {
+        if let Some(sun) = &set.surroundings.sun {
+            stage.add_daylight(sun, &set.surroundings)?;
+        } else if set.lights.is_empty() {
             stage.scene.add_default_light_if_unlit();
             stage
                 .warnings
@@ -509,6 +511,58 @@ impl Stage {
             ..node
         }));
         Ok(triangles)
+    }
+
+    /// Add the sun where it is, and a sky to go with it unless the set
+    /// gives its own.
+    fn add_daylight(
+        &mut self,
+        sun: &crate::project::SunSpec,
+        surroundings: &crate::project::Surroundings,
+    ) -> Result<(), String> {
+        let at = sun
+            .position()
+            .map_err(|problem| format!("surroundings.sun: {problem}"))?;
+        let daylight = corrode_core::sun::clear_sky(at.elevation_deg);
+        let to_sun = at.direction(sun.north_deg);
+        if daylight.sun_lux > 0.0 {
+            self.add_light(&LightSpec {
+                id: "sun".into(),
+                kind: LightType::Sun,
+                position: (to_sun * 100.0).to_array(),
+                aim: [0.0; 3],
+                lux: Some(daylight.sun_lux as f32),
+                candela: None,
+                lumens: None,
+                kelvin: None,
+                color: Some(daylight.sun_color),
+                cone_deg: None,
+            });
+        } else {
+            self.warnings.push(format!(
+                "the sun is {:.1} degrees below the horizon then, so only the sky lights the set",
+                -at.elevation_deg
+            ));
+        }
+        // Level ground is lit by the sun and the sky, and sends a fifth
+        // of it back up. The sky is as bright as gives the ground the
+        // light it should have from it.
+        let on_ground =
+            daylight.sun_lux * at.elevation_deg.to_radians().sin().max(0.0) + daylight.sky_lux;
+        let pi = std::f64::consts::PI;
+        let ground = (0.2 * on_ground / pi) as f32;
+        let sky = ((6.0 * daylight.sky_lux / pi) as f32 - ground).max(0.0) / 5.0;
+        let environment = &mut self.scene.environment;
+        if surroundings.ground.is_none() {
+            environment.ground = [ground; 3];
+        }
+        if surroundings.sky.is_none() {
+            environment.sky = daylight.sky_color.map(|channel| channel * sky);
+        }
+        if surroundings.background.is_none() {
+            environment.background = environment.sky;
+        }
+        Ok(())
     }
 
     fn add_light(&mut self, spec: &LightSpec) {
