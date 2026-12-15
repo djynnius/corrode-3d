@@ -113,6 +113,8 @@ jobs:
             cp target/release/apk/corrode-view.apk dist/corrode-view.apk
           else
             echo "::warning::No release key is set, so this APK is signed with a debug key. See README.md."
+            # Signed for debugging, but as small and quick as a release.
+            export CARGO_PROFILE_DEV_OPT_LEVEL=3 CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_DEV_STRIP=symbols
             cargo apk build -p corrode-view --lib
             cp target/debug/apk/corrode-view.apk dist/corrode-view-debug.apk
           fi

@@ -42,7 +42,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/djynnius/corrode-3d/main/install.ps1 | iex
 ```
 
-Android: download `corrode-view.apk` from the
+Android: download the `.apk` from the
 [latest release](https://github.com/djynnius/corrode-3d/releases/latest).
 
 Then check that the machine can render:
