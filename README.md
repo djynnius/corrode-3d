@@ -45,7 +45,9 @@ irm https://raw.githubusercontent.com/djynnius/corrode-3d/main/install.ps1 | iex
 Android: download the `.apk` from the
 [latest release](https://github.com/djynnius/corrode-3d/releases/latest).
 
-`corrode update` moves to a newer release later.
+`corrode update` moves to a newer release later. With Rust, there is also
+`cargo install --locked corrode-cli corrode-view`, and `cargo add corrode-3d` for
+the library.
 
 Then check that the machine can render:
 

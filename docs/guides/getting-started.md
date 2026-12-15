@@ -28,7 +28,7 @@ corrode update --check
 To build it yourself instead, you need [Rust](https://rustup.rs) and a C linker:
 
 ```sh
-cargo install --git https://github.com/djynnius/corrode-3d corrode-cli corrode-view
+cargo install --locked corrode-cli corrode-view
 ```
 
 Check that the machine can render:

@@ -52,11 +52,10 @@ are linear.
 
 ## Adding it to a program
 
-It is not on crates.io yet. From Rust, take it from the repository:
+From Rust, it is [`corrode-3d`](https://crates.io/crates/corrode-3d) on crates.io:
 
-```toml
-[dependencies]
-corrode-3d = { git = "https://github.com/djynnius/corrode-3d" }
+```sh
+cargo add corrode-3d
 ```
 
 `cargo run -p corrode-3d --example ball` in the repository writes a picture,
