@@ -94,6 +94,9 @@ pub struct Stage {
     pub lights: Vec<StageLight>,
     /// Things that were assumed or left out while building the set.
     pub warnings: Vec<String>,
+    /// Goes up whenever a figure is given another shape. While it stays the
+    /// same, things have only moved.
+    pub shapes: u64,
 }
 
 fn rotation(degrees: Vec3) -> Quat {
@@ -361,6 +364,7 @@ impl Stage {
             objects: Vec::new(),
             lights: Vec::new(),
             warnings: Vec::new(),
+            shapes: 0,
         };
         let defaults = Environment::default();
         stage.scene.environment = Environment {
@@ -552,7 +556,14 @@ impl Stage {
         for warning in imported.warnings {
             self.warnings.push(format!("{file}: {warning}"));
         }
-        let model = imported.scene;
+        // The model's own cameras and lights are left behind: the set and
+        // its shots supply those.
+        let mut model = imported.scene;
+        model.cameras.clear();
+        model.lights.clear();
+        for node in &mut model.nodes {
+            (node.camera, node.light) = (None, None);
+        }
 
         let mut triangles = Vec::new();
         for (node, matrix) in model.nodes.iter().zip(model.world_matrices()) {
@@ -561,52 +572,7 @@ impl Stage {
             }
         }
 
-        let scene = &mut self.scene;
-        let (nodes, meshes, materials, textures, images) = (
-            scene.nodes.len(),
-            scene.meshes.len(),
-            scene.materials.len(),
-            scene.textures.len(),
-            scene.images.len(),
-        );
-        scene.images.extend(model.images);
-        scene
-            .textures
-            .extend(model.textures.into_iter().map(|mut texture| {
-                texture.image += images;
-                texture
-            }));
-        scene
-            .materials
-            .extend(model.materials.into_iter().map(|mut material| {
-                for texture in [
-                    &mut material.base_color_texture,
-                    &mut material.metallic_roughness_texture,
-                    &mut material.normal_texture,
-                    &mut material.occlusion_texture,
-                    &mut material.emissive_texture,
-                ] {
-                    *texture = texture.map(|index| index + textures);
-                }
-                material
-            }));
-        scene
-            .meshes
-            .extend(model.meshes.into_iter().map(|mut mesh| {
-                for primitive in &mut mesh.primitives {
-                    primitive.material = primitive.material.map(|index| index + materials);
-                }
-                mesh
-            }));
-        // The model's own cameras and lights are left behind: the set and
-        // its shots supply those.
-        scene.nodes.extend(model.nodes.into_iter().map(|node| Node {
-            parent: Some(node.parent.map_or(root, |parent| parent + nodes)),
-            mesh: node.mesh.map(|mesh| mesh + meshes),
-            camera: None,
-            light: None,
-            ..node
-        }));
+        self.scene.append(model, Some(root));
         Ok(triangles)
     }
 
@@ -824,6 +790,7 @@ impl Stage {
         object.local_bounds = bounds_of(&triangles);
         object.triangles = triangles;
         self.scene.meshes[parts.mesh] = mesh;
+        self.shapes += 1;
     }
 
     /// Put every object where the shot has it at a frame of the shot,

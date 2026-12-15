@@ -465,6 +465,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "corrode-3d"
+version = "0.0.1"
+dependencies = [
+ "console_error_panic_hook",
+ "corrode-core",
+ "corrode-film",
+ "js-sys",
+ "pollster",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "corrode-cli"
 version = "0.0.1"
 dependencies = [

@@ -26,7 +26,8 @@ use crate::frame::Frame;
 use crate::gpu::Gpu;
 use crate::grade::{Encoding, Lut};
 use crate::scene::{
-    AlphaMode, Environment, LightKind, Material, Scene, Vertex, View, Wrap, rotation_looking_along,
+    AlphaMode, Bounds, Environment, LightKind, Material, Scene, Vertex, View, Wrap,
+    rotation_looking_along,
 };
 
 /// The most lights the renderer will use from one scene.
@@ -267,8 +268,34 @@ struct Draw {
     material: usize,
     object_offset: u32,
     pipeline: PipelineKey,
-    /// Middle of the object in the world, used to order see-through things.
+    /// The scene node this draws.
+    node: usize,
+    /// The box around it in its own space.
+    size: Bounds,
+    /// The middle of that in the world. See-through things are put in order
+    /// by it.
     center: Vec3,
+}
+
+/// The middle and radius of a ball around everything drawn, which shadows
+/// are fitted to. It goes by the corners of each thing's own box, so that it
+/// need not look at every vertex whenever something moves.
+fn extent(draws: &[Draw], world: &[Mat4]) -> (Vec3, f32) {
+    let corners = || {
+        draws.iter().flat_map(|draw| {
+            let matrix = world[draw.node];
+            let corners = draw.size.corners().into_iter();
+            corners.map(move |corner| matrix.transform_point3(corner))
+        })
+    };
+    if draws.is_empty() {
+        return (Vec3::ZERO, 1.0);
+    }
+    let bounds = Bounds {
+        min: corners().fold(Vec3::INFINITY, Vec3::min),
+        max: corners().fold(Vec3::NEG_INFINITY, Vec3::max),
+    };
+    (bounds.center(), bounds.radius().max(1e-3))
 }
 
 /// A scene copied to the graphics device, ready to render any number of
@@ -277,6 +304,9 @@ pub struct SceneGpu {
     draws: Vec<Draw>,
     materials: Vec<wgpu::BindGroup>,
     objects: wgpu::BindGroup,
+    object_buffer: wgpu::Buffer,
+    /// The scene nodes that have an entry in `object_buffer`, in order.
+    placed: Vec<usize>,
     lights: Vec<LightUniform>,
     profiles: [[f32; 4]; PROFILE_ROWS],
     /// Index into `lights` of the light that casts shadows, with the way it
@@ -289,6 +319,22 @@ pub struct SceneGpu {
     sky: Option<SkyGpu>,
     /// Lights left out because the scene has more than [`MAX_LIGHTS`].
     pub lights_dropped: usize,
+    /// How many nodes the scene had.
+    nodes: usize,
+}
+
+/// Where each placed node is, laid out as the shaders read it.
+fn object_data(placed: &[usize], world: &[Mat4]) -> Vec<u8> {
+    let stride = OBJECT_STRIDE as usize;
+    let mut data = vec![0; placed.len().max(1) * stride];
+    for (&node, entry) in placed.iter().zip(data.chunks_exact_mut(stride)) {
+        let uniform = ObjectUniform {
+            world_from_model: world[node].to_cols_array_2d(),
+            normal_from_model: world[node].inverse().transpose().to_cols_array_2d(),
+        };
+        entry[..size_of::<ObjectUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+    }
+    data
 }
 
 /// A panorama as the preview renderer holds it.
@@ -1236,26 +1282,26 @@ impl Renderer {
 
         // One draw for each primitive of each placed mesh.
         let mut draws = Vec::new();
-        let mut object_data: Vec<u8> = Vec::new();
-        for (node, matrix) in scene.nodes.iter().zip(&world) {
-            let Some(mesh) = node.mesh.and_then(|index| scene.meshes.get(index)) else {
+        let mut placed = Vec::new();
+        // A mesh is held once however many places it stands in.
+        let mut held: HashMap<(usize, usize), (wgpu::Buffer, wgpu::Buffer, Bounds)> =
+            HashMap::new();
+        for (node_index, (node, matrix)) in scene.nodes.iter().zip(&world).enumerate() {
+            let Some((mesh_index, mesh)) = node
+                .mesh
+                .and_then(|index| Some((index, scene.meshes.get(index)?)))
+            else {
                 continue;
             };
             let mut object_offset = None;
-            for primitive in &mesh.primitives {
+            for (part, primitive) in mesh.primitives.iter().enumerate() {
                 if primitive.indices.is_empty() || primitive.vertices.is_empty() {
                     continue;
                 }
                 // Primitives of one mesh share the node's object data.
                 let offset = *object_offset.get_or_insert_with(|| {
-                    let offset = object_data.len();
-                    let uniform = ObjectUniform {
-                        world_from_model: matrix.to_cols_array_2d(),
-                        normal_from_model: matrix.inverse().transpose().to_cols_array_2d(),
-                    };
-                    object_data.extend_from_slice(bytemuck::bytes_of(&uniform));
-                    object_data.resize(offset + OBJECT_STRIDE as usize, 0);
-                    offset as u32
+                    placed.push(node_index);
+                    (placed.len() as u32 - 1) * OBJECT_STRIDE as u32
                 });
 
                 let material_index = primitive
@@ -1267,29 +1313,38 @@ impl Renderer {
                     .get(material_index)
                     .unwrap_or(&fallback_material);
 
-                let mut min = Vec3::splat(f32::INFINITY);
-                let mut max = Vec3::splat(f32::NEG_INFINITY);
-                for vertex in &primitive.vertices {
-                    let point = Vec3::from(vertex.position);
-                    min = min.min(point);
-                    max = max.max(point);
-                }
-
+                let (vertices, indices, size) =
+                    held.entry((mesh_index, part)).or_insert_with(|| {
+                        let buffer = |label, contents, usage| {
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some(label),
+                                    contents,
+                                    usage,
+                                })
+                        };
+                        let points = || primitive.vertices.iter().map(|v| Vec3::from(v.position));
+                        let size = Bounds {
+                            min: points().fold(Vec3::INFINITY, Vec3::min),
+                            max: points().fold(Vec3::NEG_INFINITY, Vec3::max),
+                        };
+                        (
+                            buffer(
+                                "corrode vertices",
+                                bytemuck::cast_slice(&primitive.vertices),
+                                wgpu::BufferUsages::VERTEX,
+                            ),
+                            buffer(
+                                "corrode indices",
+                                bytemuck::cast_slice(&primitive.indices),
+                                wgpu::BufferUsages::INDEX,
+                            ),
+                            size,
+                        )
+                    });
                 draws.push(Draw {
-                    vertices: self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("corrode vertices"),
-                            contents: bytemuck::cast_slice(&primitive.vertices),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        }),
-                    indices: self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("corrode indices"),
-                            contents: bytemuck::cast_slice(&primitive.indices),
-                            usage: wgpu::BufferUsages::INDEX,
-                        }),
+                    vertices: vertices.clone(),
+                    indices: indices.clone(),
                     index_count: primitive.indices.len() as u32,
                     material: material_index,
                     object_offset: offset,
@@ -1298,19 +1353,18 @@ impl Renderer {
                         double_sided: material.double_sided,
                         mirrored: matrix.determinant() < 0.0,
                     },
-                    center: matrix.transform_point3((min + max) * 0.5),
+                    node: node_index,
+                    size: *size,
+                    center: matrix.transform_point3(size.center()),
                 });
             }
-        }
-        if object_data.is_empty() {
-            object_data.resize(OBJECT_STRIDE as usize, 0);
         }
         let object_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("corrode objects"),
-                contents: &object_data,
-                usage: wgpu::BufferUsages::UNIFORM,
+                contents: &object_data(&placed, &world),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         let objects = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("corrode objects"),
@@ -1339,20 +1393,59 @@ impl Renderer {
             backdrop: map.backdrop.then(|| self.backdrop(map)),
         });
 
-        let bounds = scene.bounds();
+        let (center, radius) = extent(&draws, &world);
         SceneGpu {
             sky,
             draws,
             materials,
             objects,
+            object_buffer,
+            placed,
             lights,
             shadow_light,
-            center: bounds.map_or(Vec3::ZERO, |bounds| bounds.center()),
-            radius: bounds.map_or(1.0, |bounds| bounds.radius().max(1e-3)),
+            center,
+            radius,
             environment: scene.environment,
             lights_dropped,
             profiles,
+            nodes: scene.nodes.len(),
         }
+    }
+
+    /// Bring an uploaded scene up to date after things in it have moved or
+    /// its lights or surroundings have changed. Much quicker than uploading
+    /// it again, as no shapes or pictures are sent.
+    ///
+    /// The scene must hold the same nodes, meshes, materials and panorama
+    /// as when it was uploaded; changes to those need a new upload. A
+    /// different number of nodes is refused, and nothing is changed.
+    pub fn update(&self, uploaded: &mut SceneGpu, scene: &Scene) -> bool {
+        if scene.nodes.len() != uploaded.nodes {
+            return false;
+        }
+        let world = scene.world_matrices();
+        self.queue.write_buffer(
+            &uploaded.object_buffer,
+            0,
+            &object_data(&uploaded.placed, &world),
+        );
+        for draw in &mut uploaded.draws {
+            let matrix = world[draw.node];
+            draw.center = matrix.transform_point3(draw.size.center());
+            draw.pipeline.mirrored = matrix.determinant() < 0.0;
+        }
+        let packed = pack_lights(scene, &world);
+        uploaded.lights = packed.lights;
+        uploaded.lights_dropped = packed.dropped;
+        uploaded.shadow_light = packed.shadow_light;
+        uploaded.profiles = packed.profiles;
+        uploaded.environment = scene.environment;
+        if let Some((sky, map)) = uploaded.sky.as_mut().zip(scene.sky_map.as_ref()) {
+            sky.turn = map.turn;
+            sky.strength = map.strength;
+        }
+        (uploaded.center, uploaded.radius) = extent(&uploaded.draws, &world);
+        true
     }
 
     /// A panorama as a texture, ready to be drawn behind a scene.

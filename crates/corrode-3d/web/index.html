@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Corrode 3D from JavaScript</title>
+<style>
+  body { margin: 0; background: #111; color: #ddd; font: 14px system-ui; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  p { position: fixed; left: 1em; bottom: 0; }
+</style>
+<canvas id="view"></canvas>
+<p id="note">Hold the pointer down to trace the picture.</p>
+<script type="module">
+  import init, { Camera, Renderer, Scene } from "./corrode_3d.js";
+
+  const canvas = document.getElementById("view");
+  const note = document.getElementById("note");
+  try {
+    await init();
+    const scene = new Scene();
+    const red = scene.addMaterial({ color: [0.8, 0.05, 0.05], roughness: 0.3 });
+    scene.addPlane(20, 20);
+    const balls = [];
+    for (let i = 0; i < 12; i++) {
+      balls.push(i ? scene.addCopy(balls[0]) : scene.addSphere(0.3, red));
+    }
+    const sun = scene.addSun(1, 0.95, 0.9, 3);
+    scene.setRotation(sun, -50, 30, 0);
+    const camera = new Camera(2, 2, 5, 0, 0.5, 0);
+
+    const renderer = await Renderer.open(canvas);
+    let held = false;
+    addEventListener("pointerdown", () => (held = true));
+    addEventListener("pointerup", () => (held = false));
+    let time = 0;
+    let last = performance.now();
+    const draw = (now) => {
+      canvas.width = innerWidth * devicePixelRatio;
+      canvas.height = innerHeight * devicePixelRatio;
+      if (!held) time += (now - last) / 1000;
+      last = now;
+      if (held) {
+        note.textContent = `${renderer.refine(scene, camera)} samples`;
+      } else {
+        balls.forEach((ball, i) => {
+          const turn = time * 0.5 + (i * Math.PI) / 6;
+          scene.setPosition(ball, 2 * Math.cos(turn), 0.5 + 0.2 * Math.sin(time * 2 + i), 2 * Math.sin(turn));
+        });
+        renderer.draw(scene, camera);
+      }
+      requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+  } catch (error) {
+    note.textContent = error.message ?? String(error);
+  }
+</script>
+</html>

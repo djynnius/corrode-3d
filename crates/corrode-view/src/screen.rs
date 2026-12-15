@@ -100,7 +100,8 @@ pub struct Screen {
     queue: wgpu::Queue,
     renderer: Renderer,
     /// The scene as the preview renderer holds it, and its version.
-    uploaded: Option<(u64, SceneGpu)>,
+    /// Also which shapes it holds: see [`Player::shapes`].
+    uploaded: Option<(u64, (usize, u64), SceneGpu)>,
     reference: Option<Reference>,
     /// Stop adding samples to the reference renderer's picture here.
     pub samples: u32,
@@ -273,10 +274,19 @@ impl Screen {
                     self.renderer
                         .develop(picture.average(), &settings, &self.picture.view);
                 } else if let Some(scene) = player.scene_now() {
-                    if self.uploaded.as_ref().is_none_or(|(of, _)| *of != version) {
-                        self.uploaded = Some((version, self.renderer.upload(scene)));
+                    let shapes = player.shapes();
+                    let is_ready = match &mut self.uploaded {
+                        Some((of, _, _)) if *of == version => true,
+                        Some((of, held, uploaded)) if *held == shapes => {
+                            *of = version;
+                            self.renderer.update(uploaded, scene)
+                        }
+                        _ => false,
+                    };
+                    if !is_ready {
+                        self.uploaded = Some((version, shapes, self.renderer.upload(scene)));
                     }
-                    let (_, uploaded) = self.uploaded.as_ref().expect("just uploaded");
+                    let (_, _, uploaded) = self.uploaded.as_ref().expect("just uploaded");
                     // The preview keeps everything sharp, which is quicker
                     // and easier to judge framing by.
                     let view = View { lens: None, ..view };

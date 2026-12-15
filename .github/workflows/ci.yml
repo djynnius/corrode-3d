@@ -96,6 +96,12 @@ jobs:
         with:
           name: corrode-view-web
           path: dist/web
+      - name: Build and check the JavaScript library
+        run: scripts/build-js.sh && node crates/corrode-3d/web/test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corrode-3d-js
+          path: dist/js
 
   android:
     name: Android APK

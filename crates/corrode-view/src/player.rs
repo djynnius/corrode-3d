@@ -442,6 +442,20 @@ impl Player {
         self.version
     }
 
+    /// Which set is shown and how often its shapes have changed. While this
+    /// stays the same, things have only moved from one version to the next.
+    pub fn shapes(&self) -> (usize, u64) {
+        let Content::Film(film) = &self.content else {
+            return (0, 0);
+        };
+        let shown = film.open.as_ref().and_then(|open| {
+            let name = film.set_of(open.slot);
+            let place = film.project.sets.keys().position(|set| set == name)?;
+            Some((place + 1, film.stages.get(name)?.as_ref().ok()?.shapes))
+        });
+        shown.unwrap_or((0, 0))
+    }
+
     /// The shape of the picture, width over height. A single scene has
     /// none of its own and fills whatever room there is.
     pub fn aspect(&self) -> Option<f32> {

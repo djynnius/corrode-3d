@@ -18,8 +18,8 @@ use corrode_core::gpu::{self, Gpu};
 use corrode_core::grade::{Encoding, Lut};
 use corrode_core::render::{Exposure, PICTURE_FORMAT, RenderSettings, Renderer, ToneMapping};
 use corrode_core::scene::{
-    Camera, Environment, Image, Light, LightKind, Material, Projection, Scene, Texture, Transform,
-    Wrap,
+    Camera, Environment, Image, Light, LightKind, Material, Node, Projection, Scene, Texture,
+    Transform, Wrap,
 };
 use corrode_core::shapes;
 
@@ -919,4 +919,49 @@ fn demo_scene_matches_the_stored_picture() {
     let scene = Scene::demo();
     let frame = render(&gpu, &scene, RenderSettings::default(), 320, 180);
     assert_matches_golden(&frame, "demo");
+}
+
+#[test]
+fn moving_things_looks_the_same_as_sending_the_scene_again() {
+    let Some(gpu) = open_gpu() else { return };
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+    let mut scene = Scene::demo();
+    // Two more of the first mesh, one of them inside out.
+    let mesh = scene.nodes.iter().find_map(|node| node.mesh);
+    for (x, size) in [(-1.5, 0.3), (1.5, -0.3)] {
+        scene.add_node(Node {
+            mesh,
+            transform: Transform {
+                scale: Vec3::new(size, 0.3, 0.3),
+                ..Transform::from_translation(Vec3::new(x, 1.5, 0.0))
+            },
+            ..Node::default()
+        });
+    }
+    let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+    let settings = RenderSettings::default();
+    let mut moved = renderer.upload(&scene);
+    let before = renderer
+        .render_frame(&moved, &view, &settings, 160, 90)
+        .unwrap();
+
+    let last = scene.nodes.len() - 1;
+    scene.nodes[last].transform.translation.y = 0.8;
+    scene.nodes[last].transform.scale.x = 0.5;
+    scene.nodes[last - 1].transform.rotation = Quat::from_rotation_z(0.7);
+    scene.lights[0].intensity *= 0.5;
+    scene.environment.sky = [0.1, 0.2, 0.6];
+    assert!(renderer.update(&mut moved, &scene));
+    let after = renderer
+        .render_frame(&moved, &view, &settings, 160, 90)
+        .unwrap();
+    let again = renderer.upload(&scene);
+    let fresh = renderer
+        .render_frame(&again, &view, &settings, 160, 90)
+        .unwrap();
+    assert!(after.rgba == fresh.rgba, "moved and sent again differ");
+    assert!(after.rgba != before.rgba, "nothing moved");
+
+    scene.add_node(Node::default());
+    assert!(!renderer.update(&mut moved, &scene));
 }

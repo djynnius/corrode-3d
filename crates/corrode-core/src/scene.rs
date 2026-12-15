@@ -486,6 +486,52 @@ impl Scene {
         })
     }
 
+    /// Bring everything in another scene into this one, its cameras and
+    /// lights included, under `parent` if there is one. Its surroundings
+    /// are left behind. Returns the index its first node has here; the rest
+    /// follow in order.
+    pub fn append(&mut self, other: Scene, parent: Option<usize>) -> usize {
+        let nodes = self.nodes.len();
+        let (meshes, cameras, lights) = (self.meshes.len(), self.cameras.len(), self.lights.len());
+        let (materials, textures, images) =
+            (self.materials.len(), self.textures.len(), self.images.len());
+        self.images.extend(other.images);
+        self.textures
+            .extend(other.textures.into_iter().map(|texture| Texture {
+                image: texture.image + images,
+                ..texture
+            }));
+        self.materials
+            .extend(other.materials.into_iter().map(|mut material| {
+                for texture in [
+                    &mut material.base_color_texture,
+                    &mut material.metallic_roughness_texture,
+                    &mut material.normal_texture,
+                    &mut material.occlusion_texture,
+                    &mut material.emissive_texture,
+                ] {
+                    *texture = texture.map(|index| index + textures);
+                }
+                material
+            }));
+        self.meshes.extend(other.meshes.into_iter().map(|mut mesh| {
+            for primitive in &mut mesh.primitives {
+                primitive.material = primitive.material.map(|index| index + materials);
+            }
+            mesh
+        }));
+        self.cameras.extend(other.cameras);
+        self.lights.extend(other.lights);
+        self.nodes.extend(other.nodes.into_iter().map(|node| Node {
+            parent: node.parent.map(|index| index + nodes).or(parent),
+            mesh: node.mesh.map(|index| index + meshes),
+            camera: node.camera.map(|index| index + cameras),
+            light: node.light.map(|index| index + lights),
+            ..node
+        }));
+        nodes
+    }
+
     /// The matrix placing each node in the world, in node order.
     pub fn world_matrices(&self) -> Vec<Mat4> {
         let mut world: Vec<Option<Mat4>> = vec![None; self.nodes.len()];
