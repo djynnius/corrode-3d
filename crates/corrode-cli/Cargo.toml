@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 corrode-core.workspace = true
-corrode-film = { path = "../corrode-film", version = "0.0.1" }
+corrode-film = { path = "../corrode-film", version = "0.1.0" }
 clap = { version = "4", features = ["derive"] }
 pollster = "1"
 serde = { version = "1", features = ["derive"] }

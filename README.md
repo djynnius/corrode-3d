@@ -4,7 +4,7 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 10, pipeline and API.** Corrode takes a project file that
+**Status: milestone 11, hardening.** Corrode takes a project file that
 describes sets and shots in film terms ("medium close-up of MARA over JOE's
 shoulder, push in 40 cm"), works out exact cameras, answers questions about
 each shot without rendering it, and renders stills and an animatic. It
@@ -304,8 +304,9 @@ corrode frames reference.mp4 -o stills/ --cuts
 
 - `shotlist images` finds the panels on storyboard sheets or photographed
   shot lists (PNG or JPEG): drawn frames, pasted pictures or a ruled table,
-  in reading order. Each panel is cut out and becomes a shot stub with the
-  panel as its reference. It also writes each sheet with the panels outlined
+  in reading order. Drawings may run across the frames, and the sheet may
+  be askew or seen at a slant: each panel is cut out, straightened, and
+  becomes a shot stub with the panel as its reference. It also writes each sheet with the panels outlined
   and numbered, to check by eye. If panels are missed, `--rows` and
   `--columns` divide the sheet evenly instead.
 - `shotlist data` reads a CSV or JSON table with headings such as shot,
@@ -356,8 +357,8 @@ corrode-view film.json --shot 1C --snapshot view.png   # no window needed
 ```
 
 The viewer plays a project through each shot's camera, in the project's
-picture shape, with the shots laid out along a timeline. It only looks:
-nothing it does changes the project.
+picture shape, with the shots laid out along a timeline. It never changes
+the project; notes written in it are kept beside it.
 
 | Do this | With |
 |---|---|
@@ -369,7 +370,19 @@ nothing it does changes the project.
 | Back to the shot's camera | C, or CAM |
 | Lay the shot's reference over the picture | O, or REF; `[` and `]` for how strongly |
 | Preview or reference renderer | R, or RENDER |
+| Write a note on this frame | N, or NOTE; Enter keeps it, Esc drops it |
+| Open another project or scene | F, or OPEN; or drop a file on the window |
 | Hide the bars | H |
+
+- Notes on `film.json` are kept in `film.notes.json` and marked on the
+  timeline until they are dealt with. An agent reads them with `corrode
+  notes film.json` (or the `corrode_notes` tool) and marks them with
+  `--done 3`. `--add "text" --shot 1C --frame 12` writes one.
+- A film attached to a shot plays along with it, in the overlay or in place
+  of a shot that is not blocked yet. The film's `time_s` goes with the
+  middle of the shot; without one the two start together. This needs
+  `ffmpeg`; without it, and in the browser and on Android, a shot's still
+  references are shown instead.
 
 - A shot that is not blocked yet shows its storyboard panel, and is brown
   on the timeline.
@@ -379,7 +392,9 @@ nothing it does changes the project.
   one, so an agent can see what a person reviewing will see.
 - **Browser:** serve `dist/web` (see Building) with the project beside it
   and open `index.html?project=film.json`, or `?scene=set.glb`. Models must
-  be `.glb` or `.usdz`. It needs a browser with WebGPU.
+  be `.glb` or `.usdz`. OPEN picks a project together with the files it
+  names. Notes are kept in the browser, with a link to save them as a file.
+  It needs a browser with WebGPU.
 - **Android:** the app plays the example film. To play your own, put
   `project.json` with its models and references in
   `Android/data/dev.corrode.view/files/`.
@@ -496,9 +511,7 @@ light from glowing surfaces (checked against the calculated light under a
 glowing panel to within 1%), the sky and ground lighting the scene with
 proper shadowing, EXR output and passes.
 
-Not yet: white balance, notes written from the viewer, video
-references shown in the viewer, opening a file from inside the viewer,
-named camera models (give the sensor size
+Not yet: white balance, named camera models (give the sensor size
 instead), focus breathing and lens distortion (anamorphic lenses included:
 no barrel distortion, flares or breathing), HDR (PQ) and P3 displays, auto-exposure, animation and
 skinning (files show their rest pose), shadows from
@@ -509,13 +522,18 @@ Known limits of the viewer: it has been checked by drawing its window to a
 picture on a software renderer, and its browser build by loading a project
 in headless Chromium, which cannot show WebGPU pictures. It has not yet
 been tried by hand on a desktop screen, a phone or a visible browser, so
-how dragging and pinching feel is untested. There is no WebGL2 fallback.
+how dragging and pinching feel is untested. A phone browser shows no
+keyboard for notes, and the one on Android has not been tried on a device.
+There is no WebGL2 fallback.
 
-Known limits of working from references: panels are found on sheets that
-are roughly square-on (a couple of degrees of turn is fine; a sheet
-photographed at a steep angle needs `--rows` and `--columns`), and the
-finder has been tested on drawn sheets, not yet on a library of real
-photographed ones. The outline measure in `compare` says whether edges fall
+Known limits of working from references: the panel finder was tried on
+twenty pictures from Wikimedia Commons: scanned and photographed boards,
+pencil and ink, contact sheets and walls of drawings. It found the frames
+on every flat sheet that had them, but on some it also took margins or
+caption boxes for panels, and photographs of drawings pinned to a wall came
+out badly: parts of drawings, or other things in view, taken for panels. Look at the outlined sheet it
+writes. Sides may slope by up to about 14 degrees; a sheet photographed
+sideways must be turned first. The outline measure in `compare` says whether edges fall
 in the same places; it does not know what the edges are of. Cut detection
 is `ffmpeg`'s, and misses dissolves.
 

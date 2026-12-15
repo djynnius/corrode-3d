@@ -517,10 +517,7 @@ pub fn shotlist_images(args: &ShotlistImagesArgs) -> Result<SheetsSplit, String>
         let mut names = Vec::new();
         for (index, panel) in found.iter().enumerate() {
             let file = folder.join(format!("{stem}-{:02}.png", index + 1));
-            write_picture(
-                &sheet.cropped(panel.x, panel.y, panel.width, panel.height),
-                &file,
-            )?;
+            write_picture(&panels::cut(&sheet, panel), &file)?;
             let shot = match (&mut draft, place) {
                 (Some(draft), Some(place)) => {
                     let id = fresh_id(&mut taken, &mut next_id);
