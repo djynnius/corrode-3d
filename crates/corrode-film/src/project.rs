@@ -456,6 +456,11 @@ pub struct SceneEntry {
     /// Pictures and films to work from.
     #[serde(default)]
     pub references: Vec<Reference>,
+    /// The two objects the scene's line of action runs between, as
+    /// `["MARA", "JOE"]`: the line cameras should stay to one side of.
+    /// Left out, it is taken from the scene's first shot of two people.
+    #[serde(default)]
+    pub line: Option<[String; 2]>,
 }
 
 /// How much of the subject the picture takes in.
@@ -1103,6 +1108,25 @@ impl Project {
             for (c, scene) in sequence.scenes.iter().enumerate() {
                 for problem in Reference::problems(&scene.references) {
                     problems.push(format!("sequences[{s}].scenes[{c}]: {problem}"));
+                }
+                if let Some([one, other]) = &scene.line {
+                    let place = format!("sequences[{s}].scenes[{c}].line");
+                    let on_set = |id: &String| {
+                        self.sets
+                            .get(&scene.set)
+                            .is_some_and(|set| set.objects.iter().any(|object| &object.id == id))
+                    };
+                    for id in [one, other] {
+                        if !on_set(id) {
+                            problems.push(format!(
+                                "{place}: there is no object \"{id}\" on set \"{}\"",
+                                scene.set
+                            ));
+                        }
+                    }
+                    if one == other {
+                        problems.push(format!("{place}: needs two different objects"));
+                    }
                 }
             }
         }

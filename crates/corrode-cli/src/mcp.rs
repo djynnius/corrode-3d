@@ -356,6 +356,17 @@ const TOOLS: &[Tool] = &[
         size: &[],
     },
     Tool {
+        name: "corrode_continuity",
+        about: "Check that the shots of each scene cut together: cameras that cross the 180-degree line between the two people a scene is about, singles whose eyelines will not meet, things that cross the picture one way in one shot and the other way in the next, and things or people that are not where, or how, the shot before left them. Says which side of the line each camera is on.",
+        command: &["continuity"],
+        fields: &[
+            PROJECT,
+            may("scene", Kind::Text, "Check this scene only, by name."),
+        ],
+        writes: Writes::Nothing,
+        size: &[],
+    },
+    Tool {
         name: "corrode_patch",
         about: "Change a project a little at a time with a JSON Patch (RFC 6902), instead of writing the whole file again. Says which shots the change touches, so only those need looking at again, and can render a still of each. All of the patch is applied or none of it; a project that would not be sound is left as it was.",
         command: &["patch"],

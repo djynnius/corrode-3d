@@ -4,6 +4,7 @@
 //! result without parsing prose. On failure the JSON is an object with a
 //! single `error` field and the exit code is 1.
 
+mod continuity;
 mod doctor;
 mod film;
 mod filmbacks;
@@ -111,6 +112,14 @@ enum Command {
     /// Say where the sun is for a place, date and time, and how strong
     /// daylight is then
     Sun(SunArgs),
+    /// Check that the shots of each scene cut together
+    ///
+    /// Looks for cameras that cross the 180-degree line between the two
+    /// people a scene is about, singles whose eyelines will not meet,
+    /// things that cross the picture one way in one shot and the other
+    /// way in the next, and things and people that are not where, or
+    /// how, the shot before left them.
+    Continuity(continuity::ContinuityArgs),
     /// Change a project by a JSON Patch and say which shots it touches
     ///
     /// A patch is a list of operations (RFC 6902):
@@ -822,6 +831,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Match(args) => done(matchcam::run(&args)),
         Command::Sun(args) => done(sheets::sun(&args)),
         Command::Patch(args) => done(patch::run(&args)),
+        Command::Continuity(args) => done(continuity::run(&args)),
         Command::Plan(args) => done(sheets::plan(&args)),
         Command::Sheet(args) => done(sheets::sheets(&args)),
         Command::Mcp => Err("the tool server cannot be started from within itself".into()),

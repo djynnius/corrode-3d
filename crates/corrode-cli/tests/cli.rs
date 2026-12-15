@@ -435,7 +435,10 @@ fn describes_a_shot_without_rendering_it() {
         .iter()
         .find(|object| object["id"] == "MARA")
         .unwrap();
-    assert!(mara["in_picture"].as_f64().unwrap() > 0.1);
+    // A close-up takes in her head and shoulders: a small part of her.
+    let share = mara["in_picture"].as_f64().unwrap();
+    assert!(share > 0.05 && share < 0.3, "{share}");
+    assert_eq!(mara["hidden"], 0.0);
 
     let missing = corrode(&["shot", path.to_str().unwrap(), "9Z", "--json"]);
     assert!(
@@ -1126,6 +1129,61 @@ fn patches_a_project_and_says_which_shots_changed() {
         assert_eq!(std::fs::read_to_string(&project).unwrap(), saved);
     }
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn checks_that_a_scene_cuts_together() {
+    // The example film holds to its line.
+    let project = example_project("continuity", |_| {});
+    let output = corrode(&[
+        "continuity",
+        project.to_str().unwrap(),
+        "--strict",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["issues"], 0);
+    let scene = &report["scenes"][0];
+    assert_eq!(scene["line"], serde_json::json!(["MARA", "JOE"]));
+    assert_eq!(scene["sides"][2]["shot"], "1C");
+    assert_eq!(scene["sides"][2]["side"], scene["sides"][3]["side"]);
+    assert_eq!(scene["sides"][5]["side"], "on the line");
+
+    // Take the reverse over the wrong shoulder, and leave Mara sitting
+    // where the shot before had her standing.
+    let text = std::fs::read_to_string(&project).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    let shots = &mut value["sequences"][0]["scenes"][0]["shots"];
+    shots[3]["thirds"] = "left".into();
+    shots[4]["action"] = serde_json::json!([{ "object": "MARA", "pose": "sitting" }]);
+    std::fs::write(&project, value.to_string()).unwrap();
+    let output = corrode(&["continuity", project.to_str().unwrap(), "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    let issues = report["scenes"][0]["issues"].as_array().unwrap();
+    let kinds: Vec<&str> = issues
+        .iter()
+        .map(|issue| issue["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"line") && kinds.contains(&"pose"),
+        "{kinds:?}"
+    );
+    assert_eq!(report["issues"], issues.len());
+    let line = issues.iter().find(|issue| issue["kind"] == "line").unwrap();
+    assert_eq!(line["shots"], serde_json::json!(["1C", "1D"]));
+    // Strict makes that a failure; a scene that is not there is named.
+    let strict = corrode(&["continuity", project.to_str().unwrap(), "--strict"]);
+    assert!(!strict.status.success());
+    let text = String::from_utf8_lossy(&strict.stdout).into_owned();
+    assert!(text.contains("will not cut together"), "{text}");
+    let missing = corrode(&["continuity", project.to_str().unwrap(), "--scene", "9"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("there is no scene \"9\". Scenes: 1.")
+    );
+    std::fs::remove_dir_all(project.parent().unwrap()).unwrap();
 }
 
 /// A storyboard sheet: paper with framed panels in rows, each with a

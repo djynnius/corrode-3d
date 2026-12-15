@@ -4,7 +4,7 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 7, depth.** Corrode takes a project file that
+**Status: milestone 8, directing.** Corrode takes a project file that
 describes sets and shots in film terms ("medium close-up of MARA over JOE's
 shoulder, push in 40 cm"), works out exact cameras, answers questions about
 each shot without rendering it, and renders stills and an animatic. It
@@ -22,7 +22,10 @@ laid over the picture. Sets can be lit by the sun for a place, date and
 time, and by lamps from their makers' IES files; lenses can be anamorphic;
 shots can be held to what a tripod, dolly, crane, operator or drone can do;
 a camera can be solved from marks on a photograph; and each shot comes out
-as a sheet with its still, its numbers and a plan of the set.
+as a sheet with its still, its numbers and a plan of the set. A project can
+be changed a little at a time by patch, figures sit, kneel, walk and run,
+cameras follow, crane and rack focus, and each scene is checked for whether
+its shots will cut together.
 
 ## Install
 
@@ -108,11 +111,21 @@ A shot names its `subject` and says how to film it:
   on, as the subject's own left and right); `thirds`; `headroom`; `dutch_deg`.
 - `with` makes a two-shot, `foreground` an over-the-shoulder, `from` a point
   of view. Over a shoulder, the lens is chosen for you unless you give one.
-- `move`: push-in, pull-out, truck, pedestal, pan, tilt and arc, with a
-  distance or angle, a start, a duration and an easing.
+- `move`: push-in, pull-out, truck, pedestal, pan, tilt, arc and crane,
+  with a distance or angle, a start, a duration and an easing; `follow`,
+  which travels with the subject; and `rack-focus`, which shifts focus
+  `to` another object.
 - `camera` places the camera by hand instead, and `action` moves objects of
   the set during the shot; both take keyframes with linear, step, smooth or
   bezier easing.
+- An `action` may give a `path` instead: points to pass through at a
+  `speed` in metres a second, setting off at `start_s` and taking `ease_s`
+  to get going and to stop. The object faces the way it goes.
+- A figure has a `pose`, on the set or in a shot's `action`: standing,
+  sitting, seated-at-table, walking, running, crouching, kneeling or lying.
+  On a path a figure walks, or runs above 2.5 m/s, with its legs in step
+  with the ground. Shot sizes follow the body: a medium close-up of someone
+  sitting still cuts at the chest.
 
 `corrode shot` reports the camera's position and lens, the shot size
 achieved, depth of field and whether the subject is inside it, the light
@@ -127,6 +140,31 @@ with an error. `corrode validate` does the same for the whole project.
 and frame number on it. Shots where nothing moves are rendered once.
 `--video` joins them into a film file and needs `ffmpeg`. `--motion-blur`
 blurs what moves by the shutter angle.
+
+### Changing a project, and checking that it cuts
+
+```sh
+corrode patch film.json --ops '[{"op": "replace",
+    "path": "/sets/diner/lights/@key/candela", "value": 900}]' --render stills/
+corrode animatic film.json -o frames/ --shot 1C       # only that shot again
+corrode continuity film.json                          # will the scenes cut?
+```
+
+- `patch` applies a JSON Patch (RFC 6902: add, remove, replace, move, copy,
+  test) from `--ops`, a file, or standard input. A step into a list can be
+  `@` and an id (`/sets/diner/objects/@cup`) as well as a number. All of
+  it is applied or none; a project that would not be sound is left as it
+  was. It reports which shots the change touches, which are new or gone,
+  whether shots moved in time, and any shot that can no longer be filmed.
+  `--render` makes a still of each touched shot; `--dry-run` writes
+  nothing. `animatic --shot` then renders only those shots' frames again.
+- `continuity` checks each scene. It finds the line of action between the
+  two people a scene is about (the scene's `line`, or its first shot of
+  two people), says which side each camera is on, and reports cameras
+  that cross it, singles whose eyelines will not meet, things that cross
+  the picture one way and then the other, and things or people that are
+  not where, or in the pose, the shot before left them. `--strict` makes
+  a finding a failure.
 
 ### Daylight, lamps, lenses and rigs
 
@@ -376,10 +414,9 @@ light from glowing surfaces (checked against the calculated light under a
 glowing panel to within 1%), the sky and ground lighting the scene with
 proper shadowing, EXR output and passes.
 
-Not yet: poses for figures (they only stand), following a moving subject
-with the solver, white balance, notes written from the viewer, video
+Not yet: white balance, notes written from the viewer, video
 references shown in the viewer, opening a file from inside the viewer,
-changing a project by patches, named camera models (give the sensor size
+named camera models (give the sensor size
 instead), focus breathing and lens distortion (anamorphic lenses included:
 no barrel distortion, flares or breathing), HDR (PQ) and P3 displays, auto-exposure, animation and
 skinning (files show their rest pose), image-based lighting, shadows from
@@ -399,6 +436,16 @@ finder has been tested on drawn sheets, not yet on a library of real
 photographed ones. The outline measure in `compare` says whether edges fall
 in the same places; it does not know what the edges are of. Cut detection
 is `ffmpeg`'s, and misses dissolves.
+
+Known limits of directing: figures are jointed boxes in eight fixed poses,
+with no hands, head turns or blends between poses, and a stride keeps step
+only along a `path` (with `position` keys it is held mid-stride). A
+following camera keeps its offset and does not re-aim. Continuity looks at
+where cameras, things and poses are; it does not know where anyone is
+looking, so an eyeline is judged by which side of the line the camera is
+on, and it does not check heights of eyelines, costume or time of day.
+`patch` reports a shot as touched when anything on its set changed,
+whether or not that thing is in the picture.
 
 Known limits of daylight, lamps and rigs: the sky is a clear one only (no
 cloud, haze or overcast), lit evenly from blue above to ground below

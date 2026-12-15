@@ -50,7 +50,7 @@
               ]
             },
             { "id": "1B", "notes": "Two-shot once she arrives.", "seconds": 2.5, "subject": "MARA", "with": "JOE", "size": "cowboy" },
-            { "id": "1C", "notes": "Over Joe's shoulder onto Mara.", "seconds": 2.5, "subject": "MARA", "foreground": "JOE", "size": "medium-close-up" },
+            { "id": "1C", "notes": "Over Joe's left shoulder onto Mara, on the same side of the line as the two-shot.", "seconds": 2.5, "subject": "MARA", "foreground": "JOE", "size": "medium-close-up", "thirds": "left" },
             { "id": "1D", "notes": "Reverse, over Mara onto Joe.", "seconds": 2.5, "subject": "JOE", "foreground": "MARA", "size": "medium-close-up" },
             {
               "id": "1E",

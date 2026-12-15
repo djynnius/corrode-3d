@@ -5,6 +5,7 @@
 pub mod animate;
 pub mod burnin;
 pub mod compare;
+pub mod continuity;
 pub mod edit;
 pub mod figure;
 pub mod filmbacks;
