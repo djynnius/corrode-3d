@@ -612,7 +612,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "corrode_inspect",
-        about: "Describe what a glTF file holds (meshes, materials, cameras, lights, size) without rendering it.",
+        about: "Describe what a glTF or USD file holds (meshes, materials, cameras, lights, size) without rendering it.",
         command: &["inspect"],
         fields: &[must(
             "input",
@@ -624,7 +624,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "corrode_render",
-        about: "Render a still of a glTF file through a real camera. The picture comes back as an image.",
+        about: "Render a still of a glTF or USD file through a real camera. The picture comes back as an image.",
         command: &["render"],
         fields: &[
             bare(
@@ -702,6 +702,39 @@ const TOOLS: &[Tool] = &[
         size: &["--width", "960", "--height", "540"],
     },
 ];
+
+/// The tools as a page of the documentation site.
+pub fn page() -> String {
+    let mut page = String::from(
+        "# Tools for agents\n\n`corrode mcp` serves these over the Model Context Protocol. See \
+         [agents and the tool server](../topics/agents.md).\n",
+    );
+    for tool in TOOLS {
+        let command = tool.command.join(" ");
+        page += &format!(
+            "\n## {}\n\n{}\n\nThe same as `corrode {command}`.\n\n",
+            tool.name,
+            crate::docs::prose(tool.about)
+        );
+        for field in tool.fields {
+            let kind = match field.kind {
+                Kind::Text => "text".to_owned(),
+                Kind::Number => "number".into(),
+                Kind::Whole => "whole number".into(),
+                Kind::Flag => "true or false".into(),
+                Kind::List => "list of text".into(),
+                Kind::Choice(choices) => choices.join(", "),
+            };
+            let needed = if field.required { ", needed" } else { "" };
+            page += &format!(
+                "- `{}` ({kind}{needed}): {}\n",
+                field.name,
+                crate::docs::prose(field.about)
+            );
+        }
+    }
+    page
+}
 
 fn schema_of(tool: &Tool) -> Value {
     let mut properties = Map::new();

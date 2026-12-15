@@ -1,0 +1,8 @@
+[book]
+title = "corrode 3D"
+description = "A light 3D renderer for film previsualisation, directed by AI agents."
+language = "en"
+
+[output.html]
+site-url = "/corrode-3d/"
+git-repository-url = "https://github.com/djynnius/corrode-3d"

@@ -373,7 +373,7 @@ pub enum ObjectType {
     Wall,
     /// A standing person. `height` defaults to 1.7.
     Figure,
-    /// A glTF model. Needs `file`, a path relative to the project file.
+    /// A glTF or USD model. Needs `file`, a path relative to the project file.
     Model,
 }
 

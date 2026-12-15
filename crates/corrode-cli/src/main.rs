@@ -5,6 +5,7 @@
 //! single `error` field and the exit code is 1.
 
 mod continuity;
+mod docs;
 mod doctor;
 mod film;
 mod filmbacks;
@@ -47,12 +48,12 @@ enum Command {
     Info,
     /// Check that this machine can render, and list its graphics adapters.
     Doctor,
-    /// Describe what a glTF file holds, without rendering it.
+    /// Describe what a glTF or USD file holds, without rendering it.
     Inspect {
         /// A glTF (.gltf, .glb) or USD (.usd, .usda, .usdc, .usdz) file.
         input: PathBuf,
     },
-    /// Render a still picture of a glTF file.
+    /// Render a still picture of a glTF or USD file.
     Render(Box<RenderArgs>),
     /// List the film and sensor formats that `render --filmback` knows.
     Filmbacks,
@@ -136,6 +137,9 @@ enum Command {
     /// sound is not written.
     #[command(verbatim_doc_comment)]
     Patch(patch::PatchArgs),
+    /// Write the source of the documentation site, for mdbook to build
+    #[command(hide = true)]
+    DocsSite(docs::DocsArgs),
     /// List the notes given on a project's shots in the viewer, add one,
     /// or mark them as dealt with
     Notes(notes::NotesArgs),
@@ -923,6 +927,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Match(args) => done(matchcam::run(&args)),
         Command::Sun(args) => done(sheets::sun(&args)),
         Command::Patch(args) => done(patch::run(&args)),
+        Command::DocsSite(args) => done(docs::run(&args)),
         Command::Notes(args) => done(notes::run(&args)),
         Command::Continuity(args) => done(continuity::run(&args)),
         Command::Plan(args) => done(sheets::plan(&args)),
