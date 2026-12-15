@@ -254,9 +254,17 @@ pub fn report(
         }
         // An upright surface gathers half the sky and half the ground.
         let surroundings = &stage.scene.environment;
-        let ambient_lux = std::f64::consts::PI
+        let gradient_lux = std::f64::consts::PI
             * (luminance(surroundings.sky) + luminance(surroundings.ground))
             * 0.5;
+        // A panorama's light is read where the meter faces.
+        let ambient_lux = match &stage.scene.sky_map {
+            Some(map) => {
+                let weights = corrode_core::color::acescg_luminance_weights().as_vec3();
+                f64::from(map.irradiance(normal).dot(weights))
+            }
+            None => gradient_lux,
+        };
         let from_lights: f64 = lights.iter().map(|light| light.lux).sum();
         let incident_lux = from_lights + ambient_lux;
         let key = lights

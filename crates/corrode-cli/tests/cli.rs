@@ -1153,7 +1153,7 @@ fn writes_pictures_as_camera_log_and_through_a_show_lut() {
     };
     let mean = |picture: &Frame| {
         let mut sum = [0.0f64; 3];
-        for pixel in picture.rgba.chunks_exact(4) {
+        for pixel in picture.rgba.as_chunks::<4>().0 {
             for channel in 0..3 {
                 sum[channel] += f64::from(pixel[channel]);
             }
@@ -1162,7 +1162,7 @@ fn writes_pictures_as_camera_log_and_through_a_show_lut() {
     };
     let spread = |picture: &Frame| {
         let (mut low, mut high) = (255u8, 0u8);
-        for pixel in picture.rgba.chunks_exact(4) {
+        for pixel in picture.rgba.as_chunks::<4>().0 {
             low = low.min(pixel[1]);
             high = high.max(pixel[1]);
         }
@@ -1179,7 +1179,9 @@ fn writes_pictures_as_camera_log_and_through_a_show_lut() {
     );
     let darkest = log
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|pixel| pixel[1])
         .min()
         .unwrap();
@@ -1240,6 +1242,124 @@ fn writes_pictures_as_camera_log_and_through_a_show_lut() {
         said.contains("look.encoding: \"cineon\" is not one of display, acescct, logc3"),
         "{said}"
     );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn lights_a_scene_and_a_set_by_a_panorama() {
+    let folder = scratch("hdri");
+    // Warm and bright to the left (-X), dark elsewhere.
+    let (width, height) = (64u32, 32u32);
+    let pixels: Vec<[f32; 3]> = (0..width * height)
+        .map(|index| {
+            if (8..24).contains(&(index % width)) {
+                [6.0, 3.0, 1.0]
+            } else {
+                [0.02; 3]
+            }
+        })
+        .collect();
+    let panorama = folder.join("left.hdr");
+    std::fs::write(
+        &panorama,
+        corrode_core::sky::write_hdr(width, height, &pixels),
+    )
+    .unwrap();
+
+    // The demo scene by that light alone: no default lamp is added, and
+    // the picture is warm.
+    let picture = folder.join("demo.png");
+    let output = corrode(&[
+        "render",
+        "--demo",
+        "-o",
+        picture.to_str().unwrap(),
+        "--width",
+        "96",
+        "--height",
+        "64",
+        "--hdri",
+        panorama.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(json(&output)["warnings"].as_array().unwrap().is_empty());
+    let mean = |path: &Path| {
+        let frame = Frame::from_png(&std::fs::read(path).unwrap()).unwrap();
+        let mut sum = [0.0f64; 3];
+        for pixel in frame.rgba.as_chunks::<4>().0 {
+            for channel in 0..3 {
+                sum[channel] += f64::from(pixel[channel]);
+            }
+        }
+        sum.map(|total| total / f64::from(frame.width * frame.height))
+    };
+    let [r, _, b] = mean(&picture);
+    assert!(r > b * 1.3 && r > 20.0, "{r} {b}");
+    // The reference renderer agrees on how bright and how warm.
+    let traced = folder.join("traced.png");
+    let output = corrode(&[
+        "render",
+        "--demo",
+        "-o",
+        traced.to_str().unwrap(),
+        "--width",
+        "96",
+        "--height",
+        "64",
+        "--hdri",
+        panorama.to_str().unwrap(),
+        "--renderer",
+        "reference",
+        "--samples",
+        "48",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let [tr, _, tb] = mean(&traced);
+    assert!(tr > tb * 1.3, "{tr} {tb}");
+    assert!((tr - r).abs() < r * 0.35, "preview {r}, reference {tr}");
+
+    // In a project it belongs to a set's surroundings, and the meter
+    // reads it: Mara, facing the bright side, gets more than Joe.
+    let project = example_project("hdri-film", |_| {});
+    let beside = project.parent().unwrap();
+    std::fs::copy(&panorama, beside.join("left.hdr")).unwrap();
+    let text = std::fs::read_to_string(&project).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    value["sets"]["diner"]["surroundings"] =
+        serde_json::json!({ "hdri": { "file": "left.hdr", "strength": 0.5 } });
+    value["sets"]["diner"]["lights"] = serde_json::json!([]);
+    std::fs::write(&project, value.to_string()).unwrap();
+    let still = beside.join("1B.png");
+    let output = corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "1B",
+        "--height",
+        "90",
+        "-o",
+        still.to_str().unwrap(),
+        "--json",
+    ]);
+    let report = json(&output);
+    assert!(
+        report["exposure"]["ambient_lux"].as_f64().unwrap() > 0.5,
+        "{report}"
+    );
+    let [r, _, b] = mean(&still);
+    assert!(r > b, "{r} {b}");
+
+    // A file that is not there is named.
+    value["sets"]["diner"]["surroundings"]["hdri"]["file"] = "gone.hdr".into();
+    std::fs::write(&project, value.to_string()).unwrap();
+    let output = corrode(&["shot", project.to_str().unwrap(), "1B"]);
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        said.contains("surroundings.hdri: could not read gone.hdr"),
+        "{said}"
+    );
+    std::fs::remove_dir_all(beside).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
 

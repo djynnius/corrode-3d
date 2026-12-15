@@ -373,6 +373,36 @@ impl Stage {
         for light in &set.lights {
             stage.add_light(light, folder)?;
         }
+        if let Some(hdri) = &set.surroundings.hdri {
+            let wrong = |problem: String| format!("surroundings.hdri: {problem}");
+            let bytes = match folder {
+                Models::Folder(folder) => std::fs::read(folder.join(&hdri.file))
+                    .map_err(|error| wrong(format!("could not read {}: {error}", hdri.file)))?,
+                Models::Read(read) => read(&hdri.file).map_err(wrong)?,
+            };
+            let mut map = corrode_core::sky::SkyMap::from_hdr(&bytes)
+                .map_err(|problem| wrong(format!("{}: {problem}", hdri.file)))?;
+            map.turn = hdri.turn_deg.to_radians();
+            map.backdrop = hdri
+                .backdrop
+                .unwrap_or(set.surroundings.background.is_none());
+            map.strength = match (hdri.lux, hdri.strength) {
+                (Some(lux), _) => {
+                    // What level ground gets from the map as it is.
+                    let weights = corrode_core::color::acescg_luminance_weights().as_vec3();
+                    let level = map.irradiance(Vec3::Y).dot(weights);
+                    if level <= 0.0 {
+                        return Err(wrong(format!(
+                            "{} sends no light down, so it cannot be scaled to {lux} lux",
+                            hdri.file
+                        )));
+                    }
+                    lux / level
+                }
+                (None, strength) => strength.unwrap_or(1.0),
+            };
+            stage.scene.sky_map = Some(map);
+        }
         if let Some(sun) = &set.surroundings.sun {
             stage.add_daylight(sun, &set.surroundings)?;
         } else if set.lights.is_empty() {
@@ -955,6 +985,77 @@ mod tests {
         let mut stage = Stage::build(&project.sets["s"], Path::new("."))?;
         stage.frames_per_second = project.frame_rate().as_f64();
         Ok((stage, project))
+    }
+
+    #[test]
+    fn a_panorama_lights_a_set_and_can_be_scaled_to_lux() {
+        // Bright above, dark below, written beside the project.
+        let folder = std::env::temp_dir().join(format!("corrode-hdri-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let pixels: Vec<[f32; 3]> = (0..64 * 32)
+            .map(|index| if index / 64 < 16 { [2.0; 3] } else { [0.0; 3] })
+            .collect();
+        std::fs::write(
+            folder.join("sky.hdr"),
+            corrode_core::sky::write_hdr(64, 32, &pixels),
+        )
+        .unwrap();
+        let set = |hdri: &str, more: &str| -> Set {
+            serde_json::from_str(&format!(
+                r#"{{"surroundings": {{"hdri": {hdri} {more}}}, "objects": [
+                    {{"id": "floor", "type": "floor", "size": [4, 4]}}]}}"#
+            ))
+            .unwrap()
+        };
+        let stage =
+            Stage::build(&set(r#"{"file": "sky.hdr", "turn_deg": 90}"#, ""), &folder).unwrap();
+        let map = stage.scene.sky_map.as_ref().unwrap();
+        assert_eq!((map.width, map.height), (64, 32));
+        assert!((map.turn - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(map.backdrop && map.strength == 1.0);
+        // Level ground gets 2 pi from it as it is; asked for 10 000 lux,
+        // it is scaled to give that.
+        let level = map.irradiance(Vec3::Y).y;
+        assert!((level - 2.0 * std::f32::consts::PI).abs() < 0.2, "{level}");
+        let scaled =
+            Stage::build(&set(r#"{"file": "sky.hdr", "lux": 10000}"#, ""), &folder).unwrap();
+        let map = scaled.scene.sky_map.as_ref().unwrap();
+        let weights = corrode_core::color::acescg_luminance_weights().as_vec3();
+        assert!((map.irradiance(Vec3::Y).dot(weights) - 10_000.0).abs() < 1.0);
+        // A background colour keeps the map out of sight unless asked.
+        let hidden = Stage::build(
+            &set(r#"{"file": "sky.hdr"}"#, r#", "background": [0, 0, 0]"#),
+            &folder,
+        )
+        .unwrap();
+        assert!(!hidden.scene.sky_map.as_ref().unwrap().backdrop);
+        let shown = Stage::build(
+            &set(
+                r#"{"file": "sky.hdr", "backdrop": true}"#,
+                r#", "background": [0, 0, 0]"#,
+            ),
+            &folder,
+        )
+        .unwrap();
+        assert!(shown.scene.sky_map.as_ref().unwrap().backdrop);
+
+        // What is wrong with a file is said, with its name.
+        let missing = Stage::build(&set(r#"{"file": "gone.hdr"}"#, ""), &folder)
+            .err()
+            .unwrap();
+        assert!(
+            missing.contains("surroundings.hdri: could not read gone.hdr"),
+            "{missing}"
+        );
+        std::fs::write(folder.join("bad.hdr"), b"P6 not this").unwrap();
+        let bad = Stage::build(&set(r#"{"file": "bad.hdr"}"#, ""), &folder)
+            .err()
+            .unwrap();
+        assert!(
+            bad.contains("bad.hdr: this is not a Radiance .hdr picture"),
+            "{bad}"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

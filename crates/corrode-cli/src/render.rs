@@ -333,7 +333,19 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
         }
         None => (Scene::demo(), Vec::new()),
     };
-    if scene.add_default_light_if_unlit() {
+    if let Some(file) = &args.hdri {
+        let bytes = std::fs::read(file)
+            .map_err(|error| format!("could not read the panorama {}: {error}", file.display()))?;
+        let mut map = corrode_core::sky::SkyMap::from_hdr(&bytes)
+            .map_err(|problem| format!("the panorama {}: {problem}", file.display()))?;
+        if !(args.hdri_strength > 0.0 && args.hdri_strength.is_finite()) {
+            return Err("--hdri-strength must be greater than 0".into());
+        }
+        map.turn = args.hdri_turn.to_radians();
+        map.strength = args.hdri_strength;
+        scene.sky_map = Some(map);
+    } else if scene.add_default_light_if_unlit() {
+        // A panorama is light enough on its own.
         warnings.push("the scene has no lights; a default key light was added".into());
     }
     let load = started.elapsed().as_secs_f64();

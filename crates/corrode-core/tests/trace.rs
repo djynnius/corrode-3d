@@ -19,6 +19,7 @@ use corrode_core::scene::{
     Transform, View, Wrap,
 };
 use corrode_core::shapes;
+use corrode_core::sky::SkyMap;
 use corrode_core::trace::{Pass, TraceSettings, Tracer};
 
 fn open_gpu() -> Option<Gpu> {
@@ -404,6 +405,193 @@ fn a_sphere_casts_a_shadow_and_bounced_light_fills_it() {
     let shadow = bounced.mean(14, 30, 4);
     assert!(shadow > 0.002 && shadow < lit * 0.2, "got {shadow}");
     assert!(bounced.mean(4, 4, 8) >= direct.mean(4, 4, 8) * 0.999);
+}
+
+/// A panorama that is dark but for a disc straight overhead, `radius`
+/// radians across, of a brightness that gives a level surface `lux`.
+fn overhead_lamp(radius: f32, lux: f32) -> SkyMap {
+    let (width, height) = (256u32, 128u32);
+    // Light L from a cap of half-angle a falls as L pi sin^2 a. The cap
+    // is made of whole rows of pixels.
+    let rows = (radius / PI * height as f32).round();
+    let radius = rows / height as f32 * PI;
+    let brightness = lux / (PI * radius.sin().powi(2));
+    let pixels = (0..width * height)
+        .map(|index| {
+            let polar = ((index / width) as f32 + 0.5) / height as f32 * PI;
+            if polar < radius {
+                [brightness; 3]
+            } else {
+                [0.0; 3]
+            }
+        })
+        .collect();
+    SkyMap::from_rec709(width, height, pixels)
+}
+
+#[test]
+fn a_panorama_lights_the_floor_as_calculated() {
+    let Some(gpu) = open_gpu() else { return };
+    // The same light from everywhere: a matte floor sends back its
+    // albedo times that light.
+    let mut scene = floor_scene(matte(0.5));
+    scene.sky_map = Some(SkyMap::from_rec709(64, 32, vec![[0.4; 3]; 64 * 32]));
+    let even = trace(&gpu, &scene, direct_only(), 64, 16);
+    let value = even.mean(4, 4, 8);
+    assert!(
+        value > 0.96 * 0.5 * 0.4 * 0.97 && value < (0.5 * 0.4 + 0.04 * 0.4) * 1.03,
+        "{value}"
+    );
+
+    // A small bright patch overhead, as a sun or a soft box would be: it
+    // is found by picking directions for their brightness, so a few
+    // samples are enough.
+    scene.sky_map = Some(overhead_lamp(0.12, PI));
+    let lamp = trace(&gpu, &scene, direct_only(), 64, 16);
+    assert_near(
+        lamp.mean(4, 4, 8),
+        head_on(0.5, PI),
+        0.04,
+        "under the patch",
+    );
+    // Stronger, and turned, it is the same light from the same place.
+    let map = scene.sky_map.as_mut().unwrap();
+    (map.strength, map.turn) = (2.0, 1.3);
+    let stronger = trace(&gpu, &scene, direct_only(), 64, 16);
+    assert_near(
+        stronger.mean(4, 4, 8),
+        head_on(0.5, PI) * 2.0,
+        0.04,
+        "at twice the strength",
+    );
+
+    // With bounces allowed the answer is the same: light that paths find
+    // by chance is not counted on top of light that was picked.
+    let bounced = trace(&gpu, &scene, TraceSettings::default(), 64, 16);
+    assert_near(
+        bounced.mean(4, 4, 8),
+        head_on(0.5, PI) * 2.0,
+        0.04,
+        "with bounces",
+    );
+
+    // A ball under the patch throws a shadow straight down.
+    scene.add_mesh(
+        shapes::sphere(0.5, 32),
+        Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+    );
+    let shaded = trace(&gpu, &scene, direct_only(), 32, 64);
+    // The camera looks down on the ball; beside it the floor is lit, and
+    // just outside its edge the floor is in its shadow.
+    assert!(shaded.mean(2, 2, 6) > head_on(0.5, PI) * 2.0 * 0.9);
+}
+
+#[test]
+fn the_camera_sees_the_panorama_behind_the_scene() {
+    let Some(gpu) = open_gpu() else { return };
+    // Blue above, green below, and red in a band round the horizon ahead.
+    let (width, height) = (64u32, 32u32);
+    let pixels = (0..width * height)
+        .map(|index| {
+            let (x, y) = (index % width, index / width);
+            if (14..18).contains(&y) && (28..36).contains(&x) {
+                [1.0, 0.0, 0.0]
+            } else if y < 16 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        })
+        .collect();
+    let mut scene = Scene {
+        environment: Environment::BLACK,
+        sky_map: Some(SkyMap::from_rec709(width, height, pixels)),
+        ..Scene::default()
+    };
+    // Something small in the middle, so that there is a scene to trace.
+    scene.add_mesh(
+        shapes::sphere(0.05, 8),
+        Transform::from_translation(Vec3::new(0.0, -5.0, 0.0)),
+    );
+    let view = |target: Vec3| View {
+        position: Vec3::ZERO,
+        rotation: Transform::looking_at(Vec3::ZERO, target, Vec3::Y).rotation,
+        projection: Projection::Perspective {
+            yfov: 0.3,
+            znear: 0.1,
+        },
+        lens: None,
+    };
+    let strongest = |pixel: [f32; 4]| {
+        (0..3)
+            .max_by(|a, b| pixel[*a].total_cmp(&pixel[*b]))
+            .unwrap()
+    };
+    let look = |scene: &Scene, target: Vec3| {
+        trace_view(&gpu, scene, &view(target), direct_only(), 4, 16).pixel(8, 8)
+    };
+    assert_eq!(strongest(look(&scene, Vec3::NEG_Z)), 0, "red is ahead");
+    assert_eq!(
+        strongest(look(&scene, Vec3::new(0.0, 1.0, -0.2))),
+        2,
+        "blue is above"
+    );
+    assert_eq!(
+        strongest(look(&scene, Vec3::new(0.0, -1.0, -0.2))),
+        1,
+        "green is below"
+    );
+    assert_eq!(
+        strongest(look(&scene, Vec3::new(1.0, 0.1, 0.0))),
+        2,
+        "the band is only ahead"
+    );
+    // Turned a quarter to the left, the band is found to the left.
+    scene.sky_map.as_mut().unwrap().turn = std::f32::consts::FRAC_PI_2;
+    assert_eq!(strongest(look(&scene, Vec3::NEG_X)), 0, "red has gone left");
+
+    // The preview renderer shows the same thing in the same places.
+    let seen = |scene: &Scene, target: Vec3| {
+        let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+        let uploaded = renderer.upload(scene);
+        let pixel = renderer
+            .render_frame(&uploaded, &view(target), &measured(), 16, 16)
+            .unwrap()
+            .pixel(8, 8);
+        (0..3).max_by_key(|channel| pixel[*channel]).unwrap()
+    };
+    assert_eq!(seen(&scene, Vec3::NEG_X), 0);
+    assert_eq!(seen(&scene, Vec3::new(0.0, 1.0, -0.2)), 2);
+    assert_eq!(seen(&scene, Vec3::new(0.0, -1.0, -0.2)), 1);
+    // Unless it is told to keep the plain background.
+    scene.sky_map.as_mut().unwrap().backdrop = false;
+    assert_eq!(look(&scene, Vec3::NEG_X)[0], 0.0);
+    let mut renderer = Renderer::new(&gpu, PICTURE_FORMAT);
+    let uploaded = renderer.upload(&scene);
+    let plain = renderer
+        .render_frame(&uploaded, &view(Vec3::NEG_X), &measured(), 16, 16)
+        .unwrap();
+    assert_eq!(plain.pixel(8, 8)[0], 0);
+}
+
+#[test]
+fn the_preview_lights_from_a_panorama_much_as_the_reference_does() {
+    let Some(gpu) = open_gpu() else { return };
+    // Bright above and dim below, on a matte floor.
+    let pixels = (0..64 * 32)
+        .map(|index| if index / 64 < 16 { [0.8; 3] } else { [0.1; 3] })
+        .collect();
+    let mut scene = floor_scene(matte(0.5));
+    scene.sky_map = Some(SkyMap::from_rec709(64, 32, pixels));
+    let traced = trace(&gpu, &scene, direct_only(), 64, 16).mean(4, 4, 8);
+    // The floor faces the bright half and sees none of the dim one.
+    assert_near(traced, head_on(0.5, 0.8 * PI), 0.04, "traced");
+    let shown = linear(preview(&gpu, &scene, 16).pixel(8, 8)[0]) as f32;
+    // Nine harmonics hold a step from bright to dim only roughly.
+    assert!(
+        (shown - traced).abs() < traced * 0.12,
+        "{shown} against {traced}"
+    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ pub mod ies;
 pub mod render;
 pub mod scene;
 pub mod shapes;
+pub mod sky;
 pub mod sun;
 pub mod time;
 pub mod trace;

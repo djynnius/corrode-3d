@@ -186,7 +186,10 @@ struct FrameUniform {
     ground: [f32; 3],
     shadow_texel: f32,
     shadow_offset: f32,
-    pad: [f32; 3],
+    sky_map: f32,
+    sky_turn: f32,
+    pad: f32,
+    harmonics: [[f32; 4]; 9],
     profiles: [[f32; 4]; PROFILE_ROWS],
     lights: [LightUniform; MAX_LIGHTS],
 }
@@ -282,8 +285,32 @@ pub struct SceneGpu {
     center: Vec3,
     radius: f32,
     environment: Environment,
+    /// The panorama that lights the scene, if there is one.
+    sky: Option<SkyGpu>,
     /// Lights left out because the scene has more than [`MAX_LIGHTS`].
     pub lights_dropped: usize,
+}
+
+/// A panorama as the preview renderer holds it.
+struct SkyGpu {
+    harmonics: [[f32; 4]; 9],
+    turn: f32,
+    strength: f32,
+    /// Draws it behind everything, when the camera is to see it.
+    backdrop: Option<wgpu::BindGroup>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkyUniform {
+    right: [f32; 3],
+    orthographic: f32,
+    up: [f32; 3],
+    turn: f32,
+    forward: [f32; 3],
+    strength: f32,
+    extent: [f32; 2],
+    pad: [f32; 2],
 }
 
 /// Targets that depend on the size of the picture.
@@ -343,6 +370,9 @@ pub struct Renderer {
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
 
+    sky_layout: wgpu::BindGroupLayout,
+    sky_buffer: wgpu::Buffer,
+    sky_pipeline: wgpu::RenderPipeline,
     lut_layout: wgpu::BindGroupLayout,
     lut_bind_group: wgpu::BindGroup,
     /// The show LUT in use: its size and the input range it covers.
@@ -818,6 +848,72 @@ impl Renderer {
             })
             .collect();
 
+        // The panorama behind everything.
+        let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corrode sky"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    size_of::<SkyUniform>() as u64,
+                    false,
+                ),
+                texture_entry(1, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sky_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corrode sky"),
+            size: size_of::<SkyUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("corrode sky"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("sky.wgsl").into()),
+        });
+        let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("corrode sky"),
+            bind_group_layouts: &[Some(&sky_layout)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("corrode sky"),
+            layout: Some(&sky_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            // Behind everything: it neither tests nor writes depth.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(HDR_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("corrode shadow"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()),
@@ -989,6 +1085,9 @@ impl Renderer {
             output_pipeline,
             white,
             flat_normal,
+            sky_layout,
+            sky_buffer,
+            sky_pipeline,
             lut_layout,
             lut_bind_group,
             lut: None,
@@ -1233,8 +1332,16 @@ impl Renderer {
             profiles,
         } = pack_lights(scene, &world);
 
+        let sky = scene.sky_map.as_ref().map(|map| SkyGpu {
+            harmonics: map.harmonics().map(|[r, g, b]| [r, g, b, 0.0]),
+            turn: map.turn,
+            strength: map.strength,
+            backdrop: map.backdrop.then(|| self.backdrop(map)),
+        });
+
         let bounds = scene.bounds();
         SceneGpu {
+            sky,
             draws,
             materials,
             objects,
@@ -1246,6 +1353,77 @@ impl Renderer {
             lights_dropped,
             profiles,
         }
+    }
+
+    /// A panorama as a texture, ready to be drawn behind a scene.
+    fn backdrop(&self, map: &crate::sky::SkyMap) -> wgpu::BindGroup {
+        let size = wgpu::Extent3d {
+            width: map.width,
+            height: map.height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("corrode sky"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        // Half floats stop at 65504: a sun brighter than that is clipped
+        // in the backdrop, though not in the light it gives.
+        let halves: Vec<u16> = map
+            .pixels
+            .iter()
+            .flat_map(|[r, g, b]| {
+                [*r, *g, *b, 1.0].map(|value| crate::exr::half_from_f32(value.min(65000.0)))
+            })
+            .collect();
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&halves),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(map.width * 8),
+                rows_per_image: None,
+            },
+            size,
+        );
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("corrode sky"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corrode sky"),
+            layout: &self.sky_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.sky_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &texture.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        })
     }
 
     fn ensure_targets(&mut self, width: u32, height: u32, averaging: bool) {
@@ -1422,10 +1600,39 @@ impl Renderer {
             shadow_texel: texel,
             // One and a half texels, in metres.
             shadow_offset: scene.radius * 2.0 * texel * 1.5,
-            pad: [0.0; 3],
+            sky_map: f32::from(u8::from(scene.sky.is_some())),
+            sky_turn: scene.sky.as_ref().map_or(0.0, |sky| sky.turn),
+            pad: 0.0,
+            harmonics: scene
+                .sky
+                .as_ref()
+                .map_or([[0.0; 4]; 9], |sky| sky.harmonics),
             profiles: scene.profiles,
             lights,
         };
+
+        if let Some(sky) = &scene.sky {
+            use crate::scene::Projection;
+            let (extent, orthographic) = match view.projection {
+                Projection::Perspective { yfov, .. } => {
+                    let half = (yfov * 0.5).tan();
+                    ([half * aspect, half], 0.0)
+                }
+                Projection::Orthographic { .. } => ([0.0; 2], 1.0),
+            };
+            let uniform = SkyUniform {
+                right: (view.rotation * Vec3::X).to_array(),
+                orthographic,
+                up: (view.rotation * Vec3::Y).to_array(),
+                turn: sky.turn,
+                forward: (view.rotation * Vec3::NEG_Z).to_array(),
+                strength: sky.strength,
+                extent,
+                pad: [0.0; 2],
+            };
+            self.queue
+                .write_buffer(&self.sky_buffer, 0, bytemuck::bytes_of(&uniform));
+        }
 
         self.queue.write_buffer(
             &self.output_buffer,
@@ -1545,6 +1752,11 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                if let Some(backdrop) = scene.sky.as_ref().and_then(|sky| sky.backdrop.as_ref()) {
+                    pass.set_pipeline(&self.sky_pipeline);
+                    pass.set_bind_group(0, backdrop, &[]);
+                    pass.draw(0..3, 0..1);
+                }
                 pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 for draw in &order {
                     pass.set_pipeline(&self.surface_pipelines[draw.pipeline.index()]);

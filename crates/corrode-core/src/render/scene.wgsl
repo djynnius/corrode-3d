@@ -40,6 +40,12 @@ struct Frame {
     shadow_texel: f32,
     // Distance in metres to move along the normal before looking up a shadow.
     shadow_offset: f32,
+    // 1 when a panorama lights the scene in place of the sky and ground.
+    sky_map: f32,
+    // How far the panorama is turned about the upright, in radians.
+    sky_turn: f32,
+    // The panorama as nine spherical harmonics, before it is turned.
+    harmonics: array<vec4<f32>, 9>,
     // Up to four measured light profiles, 64 steps each.
     profiles: array<vec4<f32>, 64>,
     lights: array<Light, MAX_LIGHTS>,
@@ -140,6 +146,24 @@ fn fresnel(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
 
 // How much of the surrounding light a surface reflects towards the viewer,
 // from a fitted curve (Karis, "Physically Based Shading on Mobile").
+// The panorama's light around a direction, from its harmonics. `first`
+// and `second` scale the two higher bands: 1 for the light itself, 2/3
+// and 1/4 for what falls on a matte surface, over pi.
+fn harmonic_light(world: vec3<f32>, first: f32, second: f32) -> vec3<f32> {
+    // The direction as the panorama, which may be turned, has it.
+    let sine = sin(frame.sky_turn);
+    let cosine = cos(frame.sky_turn);
+    let n = vec3<f32>(world.x * cosine - world.z * sine, world.y, world.z * cosine + world.x * sine);
+    var sum = frame.harmonics[0].rgb * 0.282095;
+    sum += first * 0.488603 * (frame.harmonics[1].rgb * n.y + frame.harmonics[2].rgb * n.z
+        + frame.harmonics[3].rgb * n.x);
+    sum += second * (1.092548 * (frame.harmonics[4].rgb * n.x * n.y + frame.harmonics[5].rgb * n.y * n.z
+        + frame.harmonics[7].rgb * n.x * n.z)
+        + frame.harmonics[6].rgb * 0.315392 * (3.0 * n.z * n.z - 1.0)
+        + frame.harmonics[8].rgb * 0.546274 * (n.x * n.x - n.y * n.y));
+    return max(sum, vec3<f32>(0.0));
+}
+
 fn environment_reflectance(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
     let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
     let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
@@ -274,10 +298,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loc
     // the difference in the direction the surface faces.
     let average = (frame.sky + frame.ground) * 0.5;
     let difference = (frame.sky - frame.ground) * 0.5;
-    let diffuse_surround = average + difference * normal.y * (2.0 / 3.0);
+    var diffuse_surround = average + difference * normal.y * (2.0 / 3.0);
     // Rough surfaces see a blurred reflection, which flattens the gradient.
     let reflected = reflect(-view, normal);
-    let specular_surround = average + difference * reflected.y * mix(1.0, 2.0 / 3.0, roughness);
+    var specular_surround = average + difference * reflected.y * mix(1.0, 2.0 / 3.0, roughness);
+    if (frame.sky_map > 0.5) {
+        // A panorama: its smooth part lights matte surfaces exactly, and
+        // stands in, blurred, for what shiny ones reflect.
+        diffuse_surround = harmonic_light(normal, 2.0 / 3.0, 0.25);
+        specular_surround = harmonic_light(reflected, mix(1.0, 2.0 / 3.0, roughness), mix(1.0, 0.25, roughness));
+    }
     color += occlusion * (diffuse_color * diffuse_surround
         + environment_reflectance(f0, roughness, n_dot_v) * specular_surround);
 

@@ -658,6 +658,24 @@ struct RenderArgs {
     #[arg(long, value_name = "FILE")]
     lut: Option<PathBuf>,
 
+    /// Light the scene by a panorama of its surroundings: a Radiance
+    /// .hdr file twice as wide as high, its middle facing along -Z.
+    #[arg(long, value_name = "FILE")]
+    hdri: Option<PathBuf>,
+
+    /// Degrees to turn the panorama about the upright.
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        allow_negative_numbers = true,
+        requires = "hdri"
+    )]
+    hdri_turn: f32,
+
+    /// What the panorama's light is multiplied by.
+    #[arg(long, default_value_t = 1.0, requires = "hdri")]
+    hdri_strength: f32,
+
     /// The camera's film or sensor format: a name from `corrode filmbacks`,
     /// or a size in millimetres such as 27.99x19.22.
     #[arg(long, default_value = corrode_film::filmbacks::DEFAULT, help_heading = "Camera")]

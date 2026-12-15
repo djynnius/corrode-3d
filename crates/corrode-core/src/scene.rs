@@ -438,6 +438,9 @@ pub struct Scene {
     pub cameras: Vec<Camera>,
     pub lights: Vec<Light>,
     pub environment: Environment,
+    /// A panorama of the surroundings to light the scene by, in place of
+    /// the environment's sky and ground.
+    pub sky_map: Option<crate::sky::SkyMap>,
 }
 
 impl Scene {

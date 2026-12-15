@@ -644,6 +644,16 @@ const TOOLS: &[Tool] = &[
                 Kind::Flag,
                 "With an .exr output: also store depth, normals, base colour and object and material numbers.",
             ),
+            may(
+                "hdri",
+                Kind::Text,
+                "Path of a Radiance .hdr panorama of the surroundings to light the scene by.",
+            ),
+            may(
+                "hdri_turn",
+                Kind::Number,
+                "Degrees to turn the panorama about the upright.",
+            ),
             EXPOSURE,
             ENCODING,
             LUT,

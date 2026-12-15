@@ -197,6 +197,56 @@ pub struct Surroundings {
     /// `iso` and a `t_stop`.
     #[serde(default)]
     pub sun: Option<SunSpec>,
+    /// A panorama photograph of the light all around (an HDRI) to light
+    /// the set by, in place of `sky` and `ground`.
+    #[serde(default)]
+    pub hdri: Option<HdriSpec>,
+}
+
+/// A high dynamic range panorama that lights a set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HdriSpec {
+    /// A Radiance `.hdr` file, relative to the project file: a panorama
+    /// twice as wide as it is high, with the horizon along its middle.
+    /// Its middle faces along -Z.
+    pub file: String,
+    /// Degrees to turn it about the upright: positive brings what was
+    /// ahead round to the left.
+    #[serde(default)]
+    pub turn_deg: f32,
+    /// What its light is multiplied by. Defaults to 1.
+    #[serde(default)]
+    pub strength: Option<f32>,
+    /// Instead of `strength`: scale it so that level ground in the open
+    /// gets this many lux, for a camera with an `iso`.
+    #[serde(default)]
+    pub lux: Option<f32>,
+    /// Whether the camera sees it behind the set. Defaults to true,
+    /// unless the surroundings give a `background` colour.
+    #[serde(default)]
+    pub backdrop: Option<bool>,
+}
+
+impl HdriSpec {
+    fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.file.trim().is_empty() {
+            problems.push("file: needs the name of a .hdr file".into());
+        }
+        if !self.turn_deg.is_finite() {
+            problems.push("turn_deg: must be a number".into());
+        }
+        for (field, value) in [("strength", self.strength), ("lux", self.lux)] {
+            if value.is_some_and(|value| !(value > 0.0 && value.is_finite())) {
+                problems.push(format!("{field}: must be greater than 0"));
+            }
+        }
+        if self.strength.is_some() && self.lux.is_some() {
+            problems.push("give \"strength\" or \"lux\", not both".into());
+        }
+        problems
+    }
 }
 
 /// Where the sun is: either worked out from a place, date and time, or
@@ -1112,6 +1162,11 @@ impl Project {
                 }
                 if let Some(problem) = light.problem() {
                     problems.push(format!("{place}: {problem}"));
+                }
+            }
+            if let Some(hdri) = &set.surroundings.hdri {
+                for problem in hdri.problems() {
+                    problems.push(format!("sets.{name}.surroundings.hdri.{problem}"));
                 }
             }
             if let Some(sun) = &set.surroundings.sun {

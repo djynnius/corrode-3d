@@ -94,6 +94,8 @@ struct TraceUniform {
     working_from_rec709: [[f32; 4]; 3],
     /// x: how many times narrower the lens opening is across than up.
     lens_shape: [f32; 4],
+    sky_map: [f32; 4],
+    sky_size: [f32; 4],
     profiles: [[f32; 4]; crate::render::PROFILE_ROWS],
     lights: [LightUniform; MAX_LIGHTS],
 }
@@ -268,6 +270,8 @@ impl Tracer {
                 data_entry(2),
                 data_entry(3),
                 data_entry(4),
+                data_entry(7),
+                data_entry(8),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -628,6 +632,24 @@ impl Tracer {
         let mut lights = [LightUniform::zeroed(); MAX_LIGHTS];
         lights[..packed.lights.len()].copy_from_slice(&packed.lights);
 
+        // The panorama, if the scene is lit by one.
+        let sky = scene.sky_map.as_ref();
+        if sky.is_some_and(|sky| sky.pixels.len() > capacity) {
+            return Err(too_large("pixels in its panorama"));
+        }
+        let sky_texels: Vec<[f32; 4]> = sky.map_or(vec![[0.0; 4]], |sky| {
+            sky.pixels
+                .iter()
+                .map(|[r, g, b]| [*r, *g, *b, 0.0])
+                .collect()
+        });
+        let sky_picks: Vec<[f32; 4]> = sky.map_or(vec![[1.0; 4]], |sky| {
+            sky.pick_table()
+                .into_iter()
+                .map(|upto| [upto, 0.0, 0.0, 0.0])
+                .collect()
+        });
+
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("corrode trace scene"),
             layout: &self.scene_layout,
@@ -668,6 +690,18 @@ impl Tracer {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.data_texture("corrode trace sky", &sky_texels),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.data_texture("corrode trace sky picks", &sky_picks),
+                    ),
+                },
             ],
         });
 
@@ -679,6 +713,17 @@ impl Tracer {
                 sky: color::acescg_from_rec709(environment.sky),
                 ground: color::acescg_from_rec709(environment.ground),
                 background: color::acescg_from_rec709(environment.background),
+                sky_map: sky.map_or([0.0; 4], |sky| {
+                    [
+                        1.0,
+                        sky.turn,
+                        sky.strength,
+                        f32::from(u8::from(sky.backdrop)),
+                    ]
+                }),
+                sky_size: sky.map_or([1.0, 1.0, 0.0, 0.0], |sky| {
+                    [sky.width as f32, sky.height as f32, 0.0, 0.0]
+                }),
                 node_count: bvh.nodes.len() as u32,
                 emitter_count: emitters.len() as u32,
                 see_through: u32::from(see_through),

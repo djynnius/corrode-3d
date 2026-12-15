@@ -66,6 +66,11 @@ struct Trace {
     working_from_rec709: mat3x3<f32>,
     // x: how many times narrower the lens opening is across than up.
     lens_shape: vec4<f32>,
+    // The panorama that lights the scene. x: 1 when there is one; y: how
+    // far it is turned; z: its strength; w: 1 when the camera sees it.
+    sky_map: vec4<f32>,
+    // Its width and height in pixels.
+    sky_size: vec4<f32>,
     // Up to four measured light profiles, 64 steps each.
     profiles: array<vec4<f32>, 64>,
     lights: array<Light, MAX_LIGHTS>,
@@ -78,6 +83,13 @@ struct Trace {
 @group(0) @binding(4) var emitters: texture_2d<f32>;
 @group(0) @binding(5) var images: texture_2d_array<f32>;
 @group(0) @binding(6) var image_sampler: sampler;
+// The panorama's pixels, a row at a time, and the table directions are
+// picked from: the chance of each cell of a grid or one before it.
+@group(0) @binding(7) var sky_pixels: texture_2d<f32>;
+@group(0) @binding(8) var sky_pick: texture_2d<f32>;
+
+const PICK_ACROSS: u32 = 128u;
+const PICK_DOWN: u32 = 64u;
 
 // The average of the paths so far.
 @group(1) @binding(0) var average_so_far: texture_2d<f32>;
@@ -548,6 +560,20 @@ fn direct(surface: Surface, view: vec3<f32>, alone: bool, rng: ptr<function, u32
             }
         }
     }
+    if (trace.sky_map.x > 0.5) {
+        // Light straight from the panorama, from a direction picked for
+        // its brightness.
+        let picked = sky_pick_direction(rng);
+        let to_sky = picked.xyz;
+        let n_dot_l = dot(surface.normal, to_sky);
+        if (n_dot_l > 0.0 && dot(surface.geometric_normal, to_sky) > 0.0 && picked.w > 0.0) {
+            let response = reflectance(surface, view, to_sky);
+            if (reaches(start, to_sky, 1e30, rng)) {
+                let weight = select(picked.w / (picked.w + response.w), 1.0, alone);
+                sum += response.rgb * n_dot_l * sky_light(to_sky) * weight / picked.w;
+            }
+        }
+    }
     return sum;
 }
 
@@ -555,6 +581,73 @@ fn direct(surface: Surface, view: vec3<f32>, alone: bool, rng: ptr<function, u32
 // colour straight down to the sky colour straight up.
 fn surroundings(direction: vec3<f32>) -> vec3<f32> {
     return mix(trace.ground, trace.sky, direction.y * 0.5 + 0.5);
+}
+
+// Where a direction falls in the panorama: across and down, 0 to 1.
+fn sky_place(direction: vec3<f32>) -> vec2<f32> {
+    let around = atan2(direction.x, -direction.z) + trace.sky_map.y;
+    return vec2<f32>(fract(around / (2.0 * PI) + 0.5), acos(clamp(direction.y, -1.0, 1.0)) / PI);
+}
+
+fn sky_pixel(x: i32, y: i32) -> vec3<f32> {
+    let width = i32(trace.sky_size.x);
+    let height = i32(trace.sky_size.y);
+    // Round the back it joins up; at the poles it stops.
+    let column = ((x % width) + width) % width;
+    let row = clamp(y, 0, height - 1);
+    return texel(sky_pixels, u32(row * width + column)).rgb;
+}
+
+// The panorama's light from a direction, blended between its pixels.
+fn sky_light(direction: vec3<f32>) -> vec3<f32> {
+    let place = sky_place(direction) * trace.sky_size.xy - 0.5;
+    let base = floor(place);
+    let part = place - base;
+    let x = i32(base.x);
+    let y = i32(base.y);
+    let top = mix(sky_pixel(x, y), sky_pixel(x + 1, y), part.x);
+    let bottom = mix(sky_pixel(x, y + 1), sky_pixel(x + 1, y + 1), part.x);
+    return mix(top, bottom, part.y) * trace.sky_map.z;
+}
+
+// How likely a cell of the picking grid is, spread over the directions
+// it covers at an angle `polar` from straight up.
+fn sky_cell_density(cell: u32, polar: f32) -> f32 {
+    var before = 0.0;
+    if (cell > 0u) {
+        before = texel(sky_pick, cell - 1u).x;
+    }
+    let chance = texel(sky_pick, cell).x - before;
+    return chance * f32(PICK_ACROSS * PICK_DOWN) / (2.0 * PI * PI * max(sin(polar), 1e-4));
+}
+
+// How likely `sky_pick_direction` is to choose a direction.
+fn sky_density(direction: vec3<f32>) -> f32 {
+    let place = sky_place(direction);
+    let column = min(u32(place.x * f32(PICK_ACROSS)), PICK_ACROSS - 1u);
+    let row = min(u32(place.y * f32(PICK_DOWN)), PICK_DOWN - 1u);
+    return sky_cell_density(row * PICK_ACROSS + column, place.y * PI);
+}
+
+// A direction chosen in proportion to the light the panorama sends from
+// it, with how likely it was.
+fn sky_pick_direction(rng: ptr<function, u32>) -> vec4<f32> {
+    let pick = next_random(rng);
+    var low = 0u;
+    var high = PICK_ACROSS * PICK_DOWN - 1u;
+    while (low < high) {
+        let middle = (low + high) / 2u;
+        if (texel(sky_pick, middle).x < pick) {
+            low = middle + 1u;
+        } else {
+            high = middle;
+        }
+    }
+    let across = (f32(low % PICK_ACROSS) + next_random(rng)) / f32(PICK_ACROSS);
+    let polar = (f32(low / PICK_ACROSS) + next_random(rng)) / f32(PICK_DOWN) * PI;
+    let around = (across - 0.5) * 2.0 * PI - trace.sky_map.y;
+    let direction = vec3<f32>(sin(around) * sin(polar), cos(polar), -cos(around) * sin(polar));
+    return vec4<f32>(direction, sky_cell_density(low, polar));
 }
 
 // ---------------------------------------------------------------------------
@@ -575,7 +668,18 @@ fn radiance(start: vec3<f32>, start_direction: vec3<f32>, rng: ptr<function, u32
     loop {
         let hit = intersect(origin, direction, 1e30, false);
         if (hit.triangle == NONE) {
-            if (bounce == 0u) {
+            if (trace.sky_map.x > 0.5) {
+                if (bounce > 0u) {
+                    // This direction could also have been picked from the
+                    // panorama at the last surface: share the credit.
+                    let picked = sky_density(direction);
+                    result += throughput * sky_light(direction) * density / (density + picked);
+                } else if (trace.sky_map.w > 0.5) {
+                    result += throughput * sky_light(direction);
+                } else {
+                    result += throughput * trace.background;
+                }
+            } else if (bounce == 0u) {
                 result += throughput * trace.background;
             } else {
                 result += throughput * surroundings(direction);
