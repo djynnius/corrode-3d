@@ -58,7 +58,7 @@ fn run() -> Result<(), String> {
         }
         match flag {
             "-h" | "--help" => {
-                println!("{HELP}");
+                print_line(HELP);
                 return Ok(());
             }
             "--shot" => shot = Some(value()?),
@@ -123,8 +123,15 @@ fn run() -> Result<(), String> {
     let png = picture.to_png().map_err(|error| error.to_string())?;
     std::fs::write(&output, png)
         .map_err(|error| format!("could not write {}: {error}", output.display()))?;
-    println!("Wrote {} ({width}x{height}).", output.display());
+    print_line(&format!("Wrote {} ({width}x{height}).", output.display()));
     Ok(())
+}
+
+/// Print a line, unless whoever was reading has stopped, as `head` does.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn print_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

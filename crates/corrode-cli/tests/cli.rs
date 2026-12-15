@@ -2563,3 +2563,30 @@ fn update_leaves_a_build_from_source_alone() {
     let error = json(&output)["error"].to_string();
     assert!(error.contains("built from source"), "{error}");
 }
+
+#[test]
+fn a_reader_that_stops_early_is_not_a_crash() {
+    let folder = scratch("pipe");
+    let bad = folder.join("bad.json");
+    std::fs::write(&bad, "{}").unwrap();
+    let bad = bad.to_str().unwrap();
+    for (arguments, code) in [
+        (&["schema"][..], 0),
+        (&["fixtures"], 0),
+        (&["filmbacks", "--json"], 0),
+        (&["validate", bad, "--json"], 1),
+    ] {
+        // Nobody is reading by the time anything is printed.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_corrode"))
+            .args(arguments)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(said, "", "{arguments:?}");
+        assert_eq!(output.status.code(), Some(code), "{arguments:?}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}

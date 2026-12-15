@@ -4,6 +4,14 @@
 //! result without parsing prose. On failure the JSON is an object with a
 //! single `error` field and the exit code is 1.
 
+/// As the standard `println!`, for every module here, but whoever reads the
+/// output may stop early, as `head` does, without that being a crash.
+macro_rules! println {
+    ($($words:tt)*) => {
+        $crate::print_line(format_args!($($words)*))
+    };
+}
+
 mod continuity;
 mod docs;
 mod doctor;
@@ -892,6 +900,20 @@ impl<T: Report> Done for T {
 impl Report for Info {
     fn print_text(&self) {
         println!("corrode {} ({} {})", self.version, self.os, self.arch);
+    }
+}
+
+/// Print a line. A reader that has gone away is not a failure, and the exit
+/// code still says how the command went; anything else, such as a full disk
+/// behind the output, is.
+fn print_line(line: std::fmt::Arguments) {
+    use std::io::{ErrorKind, Write};
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            eprintln!("corrode: could not print the result: {error}");
+            std::process::exit(1);
+        }
+        _ => {}
     }
 }
 
