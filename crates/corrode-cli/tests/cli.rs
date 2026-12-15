@@ -1537,3 +1537,142 @@ fn matches_a_camera_to_marks_on_a_picture() {
     );
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn draws_plans_and_makes_shot_sheets() {
+    let project = example_project("sheets", |project| {
+        project["sequences"][0]["scenes"][0]["shots"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "id": "9/Z" }));
+    });
+    let folder = project.parent().unwrap().to_owned();
+
+    // A plan needs no graphics device. As SVG it can be read as text.
+    let svg = folder.join("plan.svg");
+    let output = corrode(&[
+        "plan",
+        project.to_str().unwrap(),
+        "--shot",
+        "1B",
+        "--shot",
+        "1E",
+        "-o",
+        svg.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["set"], "diner");
+    assert_eq!(report["shots"], serde_json::json!(["1B", "1E"]));
+    // The floor is 8 m by 6 m, and the cameras stand off its near edge.
+    assert!(report["size_m"][0].as_f64().unwrap() > 8.0);
+    let text = std::fs::read_to_string(&svg).unwrap();
+    for word in ["MARA", "counter", "key", "1B", "1E"] {
+        assert!(text.contains(&format!(">{word}</text>")), "no {word}");
+    }
+    // 1E pushes in, which shows as a dashed line; 1B stands still.
+    assert_eq!(text.matches("stroke-dasharray").count(), 1);
+
+    // Every shot of the set, from the side, as a picture; the stub has
+    // no camera and is said to have none.
+    let png = folder.join("side.png");
+    let report = json(&corrode(&[
+        "plan",
+        project.to_str().unwrap(),
+        "--view",
+        "side",
+        "--width",
+        "500",
+        "-o",
+        png.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(report["shots"].as_array().unwrap().len(), 6);
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("\"9/Z\" is not blocked yet")
+    );
+    let picture = Frame::from_png(&std::fs::read(&png).unwrap()).unwrap();
+    assert_eq!(picture.width, 500);
+    // An elevation of a room 3 m high is wider than it is tall.
+    assert!(picture.height < 450, "{}", picture.height);
+
+    let wrong = corrode(&[
+        "plan",
+        project.to_str().unwrap(),
+        "--set",
+        "bar",
+        "-o",
+        "x.svg",
+        "--json",
+    ]);
+    assert!(
+        json(&wrong)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Sets: diner.")
+    );
+
+    if !can_render() {
+        return;
+    }
+    let sheets = folder.join("sheets");
+    let output = corrode(&[
+        "sheet",
+        project.to_str().unwrap(),
+        "--shot",
+        "1E",
+        "--shot",
+        "9/Z",
+        "-o",
+        sheets.to_str().unwrap(),
+        "--width",
+        "900",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    let made = report["sheets"].as_array().unwrap();
+    assert_eq!(made.len(), 2);
+    // The numbers on the page are the ones `shot` reports.
+    let shot = json(&corrode(&[
+        "shot",
+        project.to_str().unwrap(),
+        "1E",
+        "--json",
+    ]));
+    assert_eq!(made[0]["shot"], "1E");
+    assert_eq!(made[0]["lens_mm"], shot["camera"]["focal_length_mm"]);
+    assert_eq!(made[0]["focus_m"], shot["focus"]["distance_m"]);
+    assert_eq!(made[0]["camera_height_m"], shot["camera"]["position"][1]);
+    assert_eq!(made[0]["tilt_deg"], shot["camera"]["tilt_deg"]);
+    assert_eq!(
+        made[0]["distance_to_subject_m"],
+        shot["subject"]["distance_m"]
+    );
+    assert_eq!(made[0]["size"], "close-up");
+    assert_eq!(made[0]["seconds"], 3.0);
+    assert_eq!(made[0]["problems"], serde_json::json!([]));
+    let page = Frame::from_png(&std::fs::read(made[0]["file"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(page.width, 900);
+    // The still is on the left, lit, and the plan beside it is paper.
+    let [r, g, b, _] = page.pixel(200, 150);
+    assert!(u32::from(r) + u32::from(g) + u32::from(b) > 90);
+    assert_ne!(page.pixel(200, 150), page.pixel(10, 10));
+
+    // The stub gets a page too, named so that it can be a file, saying
+    // what it lacks.
+    assert!(made[1]["file"].as_str().unwrap().ends_with("9_Z.png"));
+    assert_eq!(made[1]["lens_mm"], Value::Null);
+    assert!(
+        made[1]["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("not blocked yet")
+    );
+    assert!(std::path::Path::new(made[1]["file"].as_str().unwrap()).is_file());
+    std::fs::remove_dir_all(folder).unwrap();
+}

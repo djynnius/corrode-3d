@@ -24,13 +24,13 @@ use crate::{AnimaticArgs, DisplayArg, LookArgs, Report, ShotArgs, ToneMappingArg
 const SHUTTER_STEPS: usize = 16;
 
 /// A graphics device and a renderer that makes pictures in memory.
-struct Studio {
-    gpu: Gpu,
-    renderer: Renderer,
+pub(crate) struct Studio {
+    pub(crate) gpu: Gpu,
+    pub(crate) renderer: Renderer,
 }
 
 impl Studio {
-    fn open() -> Result<Self, String> {
+    pub(crate) fn open() -> Result<Self, String> {
         let instance = gpu::instance(None);
         let gpu = pollster::block_on(Gpu::new(&instance, None)).map_err(|error| {
             format!("{error}. Run `corrode doctor` to see what this machine offers.")
@@ -62,14 +62,14 @@ pub(crate) fn folder_of(path: &Path) -> PathBuf {
 }
 
 /// Builds each set the first time a shot needs it.
-struct Stages<'a> {
+pub(crate) struct Stages<'a> {
     project: &'a Project,
     folder: PathBuf,
     built: HashMap<String, Stage>,
 }
 
 impl<'a> Stages<'a> {
-    fn new(project: &'a Project, path: &Path) -> Self {
+    pub(crate) fn new(project: &'a Project, path: &Path) -> Self {
         Self {
             project,
             folder: folder_of(path),
@@ -77,9 +77,29 @@ impl<'a> Stages<'a> {
         }
     }
 
+    /// A set by its name, built if it has not been.
+    pub(crate) fn set(&mut self, name: &str) -> Result<&mut Stage, String> {
+        if !self.built.contains_key(name) {
+            let set = self
+                .project
+                .sets
+                .get(name)
+                .ok_or_else(|| format!("there is no set \"{name}\""))?;
+            let stage = Stage::build(set, &self.folder)
+                .map_err(|error| format!("set \"{name}\": {error}"))?;
+            self.built.insert(name.to_owned(), stage);
+        }
+        Ok(self.built.get_mut(name).expect("the set was just built"))
+    }
+
+    /// The sets built so far, by name.
+    pub(crate) fn built(&self) -> impl Iterator<Item = (&String, &Stage)> {
+        self.built.iter()
+    }
+
     /// The set a shot is filmed on, posed at the shot's first frame, with
     /// the shot's camera worked out.
-    fn open(&mut self, entry: &ShotRef<'_>) -> Result<(&mut Stage, ShotCamera), String> {
+    pub(crate) fn open(&mut self, entry: &ShotRef<'_>) -> Result<(&mut Stage, ShotCamera), String> {
         let name = &entry.scene.set;
         if !self.built.contains_key(name) {
             let set = &self.project.sets[name];
@@ -92,6 +112,14 @@ impl<'a> Stages<'a> {
         let camera = ShotCamera::resolve(self.project, entry.shot, stage)
             .map_err(|error| format!("{}: {error}", entry.location()))?;
         Ok((stage, camera))
+    }
+}
+
+/// Settings for a quick still with everything sharp.
+pub(crate) fn plain_settings(exposure: Exposure) -> RenderSettings {
+    RenderSettings {
+        exposure,
+        ..RenderSettings::default()
     }
 }
 

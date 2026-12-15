@@ -9,6 +9,7 @@ pub mod figure;
 pub mod filmbacks;
 pub mod matching;
 pub mod panels;
+pub mod plan;
 pub mod project;
 pub mod query;
 pub mod shotlist;

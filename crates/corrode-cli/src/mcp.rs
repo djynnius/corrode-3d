@@ -335,6 +335,56 @@ const TOOLS: &[Tool] = &[
         size: &[],
     },
     Tool {
+        name: "corrode_plan",
+        about: "Draw a set from above (or from the front or side) with its objects, its lights and the cameras of its shots: where each camera stands, what it takes in, and where a move takes it. Each square of the grid is a metre. Comes back as an image. Use it to check blocking and to see where there is room for a camera or a light.",
+        command: &["plan"],
+        fields: &[
+            PROJECT,
+            may(
+                "shot",
+                Kind::List,
+                "Shots whose cameras to draw. With none, every shot on the set.",
+            ),
+            may(
+                "set",
+                Kind::Text,
+                "The set, when there is more than one and no shot is named.",
+            ),
+            may(
+                "view",
+                Kind::Choice(&["top", "front", "side"]),
+                "Where to look from. Default top.",
+            ),
+            may(
+                "output",
+                Kind::Text,
+                "Where to write it: an .svg or a .png. Defaults to a temporary PNG.",
+            ),
+        ],
+        writes: Writes::Picture,
+        size: &[],
+    },
+    Tool {
+        name: "corrode_sheet",
+        about: "Make a shot sheet for each shot: one page with a still, the lens, stop, focus distance and what is sharp, camera height, tilt, distance to subject, shot size, move, length, and a plan of the set with the camera on it. The same numbers come back as data, and the pages as images.",
+        command: &["sheet"],
+        fields: &[
+            PROJECT,
+            may(
+                "shot",
+                Kind::List,
+                "Shots to make sheets of. With none, every shot.",
+            ),
+            may(
+                "output",
+                Kind::Text,
+                "Folder for the sheets. Defaults to a temporary folder.",
+            ),
+        ],
+        writes: Writes::Folder,
+        size: &[],
+    },
+    Tool {
         name: "corrode_shotlist_images",
         about: "Split storyboard sheets or photographed shot lists into panels and make one shot stub for each, in reading order, with the panel attached as its reference. Each sheet comes back as an image with the panels outlined and numbered: check it, and if panels were missed give rows and columns. Then read each panel and fill in its shot.",
         command: &["shotlist", "images"],

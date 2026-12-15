@@ -185,6 +185,15 @@ impl StageObject {
         bounds
     }
 
+    /// The corners of the box that fits the object as it stands: turned
+    /// with the object, so tighter than [`StageObject::bounds`].
+    pub fn box_corners(&self) -> [Vec3; 8] {
+        let matrix = self.matrix();
+        self.local_bounds
+            .corners()
+            .map(|corner| matrix.transform_point3(corner))
+    }
+
     /// The direction the object faces, level with the floor.
     pub fn facing(&self) -> Vec3 {
         let facing = rotation(self.rotation_deg) * Vec3::Z;

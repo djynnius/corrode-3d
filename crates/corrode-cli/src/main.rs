@@ -13,6 +13,7 @@ mod mcp;
 mod reference;
 mod refs;
 mod render;
+mod sheets;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -106,6 +107,11 @@ enum Command {
     /// stands on the set. Leave "lens_mm" out to have it found.
     #[command(name = "match", verbatim_doc_comment)]
     Match(MatchArgs),
+    /// Draw a set from above, with its lights and its shots' cameras
+    Plan(PlanArgs),
+    /// Make a page for each shot: a still, its lens, stop, focus, camera
+    /// height, tilt and distance to subject, and a plan of the set
+    Sheet(SheetArgs),
     /// Serve these commands as tools over the Model Context Protocol, on
     /// standard input and output.
     Mcp,
@@ -258,6 +264,55 @@ struct FramesArgs {
     /// Frames across the contact sheet.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=20))]
     columns: u32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SideArg {
+    /// From above, with the far end of the set at the top.
+    Top,
+    /// From the front, as an elevation.
+    Front,
+    /// From the right-hand side, as an elevation.
+    Side,
+}
+
+#[derive(clap::Args)]
+struct PlanArgs {
+    /// A project file
+    project: PathBuf,
+    /// Draw this shot's camera; may be given more than once. With none,
+    /// every shot on the set is drawn
+    #[arg(long)]
+    shot: Vec<String>,
+    /// The set to draw, when the project has more than one and no shot
+    /// is named
+    #[arg(long)]
+    set: Option<String>,
+    /// Where to look from
+    #[arg(long, value_enum, default_value_t = SideArg::Top)]
+    view: SideArg,
+    /// The drawing: an SVG, or a PNG picture
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Width of the drawing in pixels
+    #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(64..=8192))]
+    width: u32,
+}
+
+#[derive(clap::Args)]
+struct SheetArgs {
+    /// A project file
+    project: PathBuf,
+    /// Make a sheet for this shot; may be given more than once. With
+    /// none, every shot gets one
+    #[arg(long)]
+    shot: Vec<String>,
+    /// Folder for the sheets, one PNG a shot, named by the shot
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Width of each sheet in pixels
+    #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u32).range(600..=8192))]
+    width: u32,
 }
 
 #[derive(clap::Args)]
@@ -718,6 +773,8 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Frames(args) => done(refs::frames(&args)),
         Command::Compare(args) => done(refs::compare(*args)),
         Command::Match(args) => done(matchcam::run(&args)),
+        Command::Plan(args) => done(sheets::plan(&args)),
+        Command::Sheet(args) => done(sheets::sheets(&args)),
         Command::Mcp => Err("the tool server cannot be started from within itself".into()),
     }
 }
