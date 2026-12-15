@@ -9,6 +9,7 @@ pub mod continuity;
 pub mod edit;
 pub mod figure;
 pub mod filmbacks;
+pub mod fixtures;
 pub mod matching;
 pub mod panels;
 pub mod plan;

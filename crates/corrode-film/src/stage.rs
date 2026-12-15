@@ -624,7 +624,9 @@ impl Stage {
         if daylight.sun_lux > 0.0 {
             self.add_plain_light(&LightSpec {
                 id: "sun".into(),
-                kind: LightType::Sun,
+                kind: Some(LightType::Sun),
+                fixture: None,
+                dim: None,
                 position: (to_sun * 100.0).to_array(),
                 aim: [0.0; 3],
                 lux: Some(daylight.sun_lux as f32),
@@ -664,6 +666,9 @@ impl Stage {
 
     /// Add a light, reading its IES file if it has one.
     fn add_light(&mut self, spec: &LightSpec, folder: Models<'_>) -> Result<(), String> {
+        let spec = &spec
+            .filled()
+            .map_err(|problem| format!("light \"{}\": {problem}", spec.id))?;
         let Some(file) = spec.ies.as_deref() else {
             return self.add_plain_light(spec);
         };
@@ -689,6 +694,7 @@ impl Stage {
         } else {
             Vec3::Y
         };
+        let candela = candela * f64::from(spec.dim.unwrap_or(1.0));
         let color = match (spec.color, spec.kelvin) {
             (Some(color), _) => color,
             (None, Some(kelvin)) => color::rec709_from_kelvin(f64::from(kelvin)),
@@ -707,7 +713,7 @@ impl Stage {
         self.scene.nodes[node].name = Some(spec.id.clone());
         self.lights.push(StageLight {
             id: spec.id.clone(),
-            kind: spec.kind,
+            kind: spec.kind(),
             position,
             direction,
             intensity: candela as f32,
@@ -745,7 +751,8 @@ impl Stage {
         let half_cone = (spec.cone_deg.unwrap_or(45.0) * 0.5).to_radians();
         // A spot fades out over the outer fifth of its cone.
         let inner_cone = half_cone * 0.8;
-        let (kind, intensity, cone) = match spec.kind {
+        let dim = spec.dim.unwrap_or(1.0);
+        let (kind, intensity, cone) = match spec.kind() {
             LightType::Sun => (LightKind::Directional, spec.lux.unwrap_or(0.0), None),
             LightType::Point => {
                 let candela = spec
@@ -779,7 +786,7 @@ impl Stage {
                 profile: None,
                 name: Some(spec.id.clone()),
                 color,
-                intensity,
+                intensity: intensity * dim,
                 kind,
             },
             Transform::looking_at(position, position + direction, Vec3::Y),
@@ -787,10 +794,10 @@ impl Stage {
         self.scene.nodes[node].name = Some(spec.id.clone());
         self.lights.push(StageLight {
             id: spec.id.clone(),
-            kind: spec.kind,
+            kind: spec.kind(),
             position,
             direction,
-            intensity,
+            intensity: intensity * dim,
             color,
             cone,
             profile: None,
@@ -985,6 +992,42 @@ mod tests {
         let mut stage = Stage::build(&project.sets["s"], Path::new("."))?;
         stage.frames_per_second = project.frame_rate().as_f64();
         Ok((stage, project))
+    }
+
+    #[test]
+    fn a_fixture_fills_in_what_a_light_leaves_out() {
+        let set = |lights: &str| -> Result<Stage, String> {
+            let set: Set = serde_json::from_str(&format!(
+                r#"{{"objects": [{{"id": "floor", "type": "floor", "size": [4, 4]}}],
+                    "lights": [{lights}]}}"#
+            ))
+            .unwrap();
+            Stage::build(&set, Path::new("."))
+        };
+        let Ok(stage) = set(
+            r#"{"id": "key", "fixture": "fresnel-1k", "position": [0, 3, 0]},
+               {"id": "spotted", "fixture": "fresnel-1k", "position": [0, 3, 0], "cone_deg": 20},
+               {"id": "half", "fixture": "fresnel-1k", "position": [0, 3, 0], "dim": 0.5},
+               {"id": "gelled", "fixture": "fresnel-1k", "position": [0, 3, 0], "kelvin": 5600},
+               {"id": "bare", "fixture": "bulb-60", "position": [1, 2, 0]},
+               {"id": "measured", "fixture": "fresnel-1k", "position": [0, 3, 0], "candela": 500}"#,
+        ) else {
+            panic!("the set should build")
+        };
+        let light = |id: &str| stage.lights.iter().find(|light| light.id == id).unwrap();
+        // 7500 lumens over a 50 degree cone.
+        let flood = 7500.0 / (2.0 * std::f32::consts::PI * (1.0 - 25f32.to_radians().cos()));
+        let key = light("key");
+        assert_eq!(key.kind, LightType::Spot);
+        assert!((key.intensity - flood).abs() < 1.0, "{}", key.intensity);
+        assert!(key.color[0] > key.color[2] * 2.0, "tungsten is warm");
+        // Spotted in, the same light in a narrower beam is stronger.
+        assert!(light("spotted").intensity > flood * 5.0);
+        assert!((light("half").intensity - flood * 0.5).abs() < 1.0);
+        assert!(light("gelled").color[2] > key.color[2] * 2.0);
+        assert_eq!(light("bare").kind, LightType::Point);
+        assert!((light("bare").intensity - 800.0 / (4.0 * std::f32::consts::PI)).abs() < 0.1);
+        assert_eq!(light("measured").intensity, 500.0);
     }
 
     #[test]

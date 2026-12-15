@@ -440,8 +440,17 @@ pub enum LightType {
 #[serde(deny_unknown_fields)]
 pub struct LightSpec {
     pub id: String,
-    #[serde(rename = "type")]
-    pub kind: LightType,
+    /// What kind of light it is. Needed unless a `fixture` says.
+    #[serde(rename = "type", default)]
+    pub kind: Option<LightType>,
+    /// A lamp from `corrode fixtures`, such as `fresnel-1k`: it gives the
+    /// type, the output, the spread and the colour, each of which the
+    /// light's own fields can change.
+    #[serde(default)]
+    pub fixture: Option<String>,
+    /// How far up the lamp is turned, from 0 to 1. Defaults to 1.
+    #[serde(default)]
+    pub dim: Option<f32>,
     /// Where the light is. For a sun only the direction to `aim` matters.
     pub position: [f32; 3],
     /// The point the light is aimed at. Not needed for a point light.
@@ -1305,10 +1314,61 @@ impl Object {
 }
 
 impl LightSpec {
+    /// The light with everything its fixture gives filled in, and its
+    /// kind settled.
+    pub fn filled(&self) -> Result<Self, String> {
+        let mut light = self.clone();
+        if let Some(name) = &self.fixture {
+            let fixture = crate::fixtures::find(name)?;
+            light.kind.get_or_insert(fixture.kind);
+            if light.kind == Some(LightType::Sun) {
+                return Err(format!(
+                    "a sun cannot be the fixture \"{name}\"; leave out \"type\""
+                ));
+            }
+            if light.candela.is_none() && light.lumens.is_none() && light.ies.is_none() {
+                light.lumens = Some(fixture.lumens);
+            }
+            if light.kelvin.is_none() && light.color.is_none() {
+                light.kelvin = Some(fixture.kelvin);
+            }
+            if light.kind == Some(LightType::Spot)
+                && light.cone_deg.is_none()
+                && light.ies.is_none()
+            {
+                light.cone_deg = fixture.cone_deg;
+            }
+        }
+        if light.kind.is_none() {
+            return Err("needs a \"type\" (sun, point or spot) or a \"fixture\"".into());
+        }
+        Ok(light)
+    }
+
+    /// What kind of light it is, once its fixture has had its say.
+    pub fn kind(&self) -> LightType {
+        self.kind
+            .or_else(|| {
+                let fixture = crate::fixtures::find(self.fixture.as_deref()?).ok()?;
+                Some(fixture.kind)
+            })
+            .unwrap_or(LightType::Point)
+    }
+
     fn problem(&self) -> Option<String> {
+        if self.dim.is_some_and(|dim| !(0.0..=1.0).contains(&dim)) {
+            return Some("\"dim\" must be from 0 to 1".into());
+        }
+        match self.filled() {
+            Ok(filled) => filled.problem_once_filled(),
+            Err(problem) => Some(problem),
+        }
+    }
+
+    fn problem_once_filled(&self) -> Option<String> {
         let given =
             |value: Option<f32>| value.is_some_and(|value| value >= 0.0 && value.is_finite());
-        let message = match self.kind {
+        let message = match self.kind() {
             LightType::Sun if !given(self.lux) => {
                 "a sun needs \"lux\" (about 100000 for direct sunlight)"
             }
@@ -1607,6 +1667,50 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_needs_a_type_or_a_fixture_that_is_known() {
+        for (light, expected) in [
+            (
+                r#"{"id": "k", "position": [0, 3, 0]}"#,
+                "needs a \"type\" (sun, point or spot) or a \"fixture\"",
+            ),
+            (
+                r#"{"id": "k", "fixture": "arc", "position": [0, 3, 0]}"#,
+                "there is no fixture \"arc\". Fixtures: fresnel-300",
+            ),
+            (
+                r#"{"id": "k", "fixture": "hmi-575", "type": "sun", "position": [0, 3, 0]}"#,
+                "a sun cannot be the fixture",
+            ),
+            (
+                r#"{"id": "k", "fixture": "hmi-575", "position": [0, 3, 0], "dim": 1.5}"#,
+                "\"dim\" must be from 0 to 1",
+            ),
+            // A fresnel aimed nowhere: its fixture makes it a spot.
+            (
+                r#"{"id": "k", "fixture": "hmi-575", "position": [0, 0, 0]}"#,
+                "a spot needs \"position\" and \"aim\" to differ",
+            ),
+        ] {
+            let text = format!(
+                r#"{{"corrode": 1, "name": "t", "sets": {{"s": {{"lights": [{light}]}}}}}}"#
+            );
+            let problems = Project::from_json(&text).unwrap_err().join("\n");
+            assert!(
+                problems.contains(expected),
+                "wanted {expected:?} in {problems}"
+            );
+        }
+        let text = r#"{"corrode": 1, "name": "t", "sets": {"s": {"lights": [
+            {"id": "k", "fixture": "led-panel-1x1", "position": [0, 3, 0]}]}}}"#;
+        let project = Project::from_json(text).unwrap();
+        let light = project.sets["s"].lights[0].filled().unwrap();
+        assert_eq!(
+            (light.kind, light.lumens, light.cone_deg),
+            (Some(LightType::Spot), Some(4300.0), Some(110.0))
+        );
+    }
     use crate::solve::ShotCamera;
     use crate::stage::Stage;
 

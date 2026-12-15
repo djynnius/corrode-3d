@@ -203,6 +203,14 @@ const TOOLS: &[Tool] = &[
         size: &[],
     },
     Tool {
+        name: "corrode_fixtures",
+        about: "List the film lamps known by name (fresnels, HMIs, LED panels, household bulbs), with their output, spread and colour, for a light's \"fixture\" field.",
+        command: &["fixtures"],
+        fields: &[],
+        writes: Writes::Nothing,
+        size: &[],
+    },
+    Tool {
         name: "corrode_validate",
         about: "Check a project file and list its shots as they would be filmed. Problems name the field at fault and say what to do.",
         command: &["validate"],

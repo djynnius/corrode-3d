@@ -8,6 +8,7 @@ mod continuity;
 mod doctor;
 mod film;
 mod filmbacks;
+mod fixtures;
 mod inspect;
 mod matchcam;
 mod mcp;
@@ -54,6 +55,8 @@ enum Command {
     Render(Box<RenderArgs>),
     /// List the film and sensor formats that `render --filmback` knows.
     Filmbacks,
+    /// List the film lamps a light's "fixture" can name.
+    Fixtures,
     /// Check a project file, and list its shots as they would be filmed.
     Validate {
         /// A project file.
@@ -894,6 +897,7 @@ fn run(command: Command) -> Result<Box<dyn Done>, String> {
         Command::Inspect { input } => done(inspect::run(&input)),
         Command::Render(args) => done(render::run(&args)),
         Command::Filmbacks => done(Ok(filmbacks::run())),
+        Command::Fixtures => done(Ok(fixtures::run())),
         Command::Validate { project } => done(Ok(film::validate(&project))),
         Command::Shot(args) => done(film::shot(&args)),
         Command::Animatic(args) => done(film::animatic(&args)),
