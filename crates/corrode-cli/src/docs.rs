@@ -386,7 +386,11 @@ fn site(docs: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut files = vec![("book.toml".into(), read(docs.join("book.toml"))?)];
     let mut summary = String::new();
     for name in names {
-        let bytes = read(docs.join("guides").join(&name))?;
+        let mut bytes = read(docs.join("guides").join(&name))?;
+        if name.extension().is_some_and(|end| end == "md") {
+            // Git may have given the lines Windows endings.
+            bytes.retain(|byte| *byte != b'\r');
+        }
         if name == Path::new("SUMMARY.md") {
             summary = String::from_utf8(bytes).map_err(|_| "SUMMARY.md is not text")?;
         } else {
@@ -560,6 +564,7 @@ mod tests {
         let (_, summary) = pages.iter().find(|p| p.0.ends_with("SUMMARY.md")).unwrap();
         for (name, text) in &pages {
             let place = name.strip_prefix("src").unwrap().to_str().unwrap();
+            let place = place.replace('\\', "/");
             let is_listed = summary.contains(&format!("({place})"));
             assert!(is_listed || place == "SUMMARY.md", "{place} is not listed");
             for link in text.split("](").skip(1) {
