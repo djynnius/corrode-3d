@@ -111,7 +111,12 @@ fn command_pages() -> Vec<CommandPage> {
         let long = command
             .get_long_about()
             .map_or(about.clone(), |a| a.to_string());
-        let mut text = format!("# corrode {name}\n\n{}\n\n", prose(&long));
+        let stop = if long.ends_with(char::is_alphanumeric) {
+            "."
+        } else {
+            ""
+        };
+        let mut text = format!("# corrode {name}\n\n{}{stop}\n\n", prose(&long));
 
         let mut usage = format!("corrode {name}");
         let is_shown = |arg: &&clap::Arg| {
@@ -168,7 +173,10 @@ fn command_pages() -> Vec<CommandPage> {
                     .get_long_help()
                     .or(arg.get_help())
                     .map_or(String::new(), |help| help.to_string());
-                let help = prose(&help).replace('\n', "\n  ");
+                let mut help = prose(&help).replace('\n', "\n  ");
+                if help.ends_with(|last: char| last.is_alphanumeric() || "\")`".contains(last)) {
+                    help.push('.');
+                }
                 let _ = write!(text, "- **`{called}`**");
                 if !help.is_empty() {
                     let _ = write!(text, ": {help}");
@@ -581,6 +589,7 @@ mod tests {
         let shot = page("src/commands/shot.md");
         assert!(shot.contains("corrode shot <PROJECT> <SHOT>"), "{shot}");
         assert!(shot.contains("--renderer"));
+        assert!(shot.contains("counting from 0.\n  The default is `0`."));
         assert!(page("src/commands/shotlist-images.md").contains("--rows"));
         let format = page("src/reference/project-format.md");
         assert!(format.contains("**`subject`**") && format.contains("medium-close-up"));
