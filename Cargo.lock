@@ -465,6 +465,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "corrode"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "corrode-core",
+ "corrode-film",
+ "pollster",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "corrode-3d"
 version = "0.0.1"
 dependencies = [
@@ -476,18 +488,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "corrode-cli"
-version = "0.0.1"
-dependencies = [
- "clap",
- "corrode-core",
- "corrode-film",
- "pollster",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -18,6 +18,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
 
+use wgpu::util::DeviceExt;
+
 use crate::bvh::Bvh;
 use crate::color;
 use crate::gpu::Gpu;
@@ -214,6 +216,8 @@ pub struct Tracer {
     nothing: wgpu::BindGroup,
     max_size: u32,
     max_layers: u32,
+    /// Whether the graphics device finds what rays hit.
+    hardware: bool,
 }
 
 fn data_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -277,55 +281,86 @@ impl Tracer {
             .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
     }
 
-    /// Make a tracer. Check [`Tracer::supported`] first.
+    /// Make a tracer, using the graphics device's own ray tracing if it was
+    /// opened with it. Check [`Tracer::supported`] first.
     pub fn new(gpu: &Gpu) -> Self {
+        Self::with(gpu, gpu.ray_tracing())
+    }
+
+    /// Make a tracer that does not use the graphics device's own ray
+    /// tracing, whether it has any or not.
+    pub fn in_software(gpu: &Gpu) -> Self {
+        Self::with(gpu, false)
+    }
+
+    fn with(gpu: &Gpu, hardware: bool) -> Self {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
 
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<TraceUniform>() as u64),
+                },
+                count: None,
+            },
+            data_entry(1),
+            data_entry(2),
+            data_entry(3),
+            data_entry(4),
+            data_entry(7),
+            data_entry(8),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        if hardware {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::AccelerationStructure {
+                    vertex_return: false,
+                },
+                count: None,
+            });
+        }
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("corrode trace scene"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<TraceUniform>() as u64),
-                    },
-                    count: None,
-                },
-                data_entry(1),
-                data_entry(2),
-                data_entry(3),
-                data_entry(4),
-                data_entry(7),
-                data_entry(8),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &entries,
         });
         let reading_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("corrode trace average"),
             entries: &[data_entry(0)],
         });
+        let source = if hardware {
+            concat!(
+                "enable wgpu_ray_query;\n",
+                include_str!("trace.wgsl"),
+                include_str!("query.wgsl")
+            )
+        } else {
+            concat!(include_str!("trace.wgsl"), include_str!("walk.wgsl"))
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("corrode trace"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("corrode trace"),
@@ -398,6 +433,7 @@ impl Tracer {
         Self {
             max_size: limits.max_texture_dimension_2d,
             max_layers: limits.max_texture_array_layers,
+            hardware,
             nothing,
             device,
             queue,
@@ -611,12 +647,23 @@ impl Tracer {
             }
         }
 
-        let bvh = Bvh::build(&corners);
+        let bvh = if self.hardware {
+            // The device makes its own.
+            Bvh {
+                nodes: Vec::new(),
+                order: (0..corners.len() as u32).collect(),
+            }
+        } else {
+            Bvh::build(&corners)
+        };
         let too_large = |what| RenderError::SceneTooLarge { what };
         let capacity = self.max_size as usize * DATA_WIDTH as usize;
         // Whole numbers are passed to the shader as 32-bit floats, which
         // hold them exactly up to 2^24.
         if triangles.len() * TRIANGLE_TEXELS > capacity || triangles.len() >= (1 << 22) {
+            return Err(too_large("triangles"));
+        }
+        if self.hardware && triangles.len() as u64 * 36 > self.device.limits().max_buffer_size {
             return Err(too_large("triangles"));
         }
         if materials.len() > capacity {
@@ -679,59 +726,62 @@ impl Tracer {
                 .collect()
         });
 
+        let world = self.hardware.then(|| self.hand_over(&corners));
+        let data = |label, texels: &[[f32; 4]]| self.data_texture(label, texels);
+        let nodes_view = data("corrode trace nodes", &node_texels);
+        let triangles_view = data("corrode trace triangles", &triangle_texels);
+        let materials_view = data("corrode trace materials", &materials);
+        let emitters_view = data("corrode trace emitters", &emitters);
+        let sky_view = data("corrode trace sky", &sky_texels);
+        let sky_picks_view = data("corrode trace sky picks", &sky_picks);
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&nodes_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&triangles_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&materials_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&emitters_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&images),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&sky_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&sky_picks_view),
+            },
+        ];
+        if let Some(world) = &world {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::AccelerationStructure(world),
+            });
+        }
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("corrode trace scene"),
             layout: &self.scene_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.data_texture("corrode trace nodes", &node_texels),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.data_texture("corrode trace triangles", &triangle_texels),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.data_texture("corrode trace materials", &materials),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.data_texture("corrode trace emitters", &emitters),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&images),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.data_texture("corrode trace sky", &sky_texels),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.data_texture("corrode trace sky picks", &sky_picks),
-                    ),
-                },
-            ],
+            entries: &entries,
         });
 
         let environment = scene.environment;
@@ -781,6 +831,72 @@ impl Tracer {
                 images_dropped,
             },
         })
+    }
+
+    /// Give the graphics device the triangles to trace rays against.
+    fn hand_over(&self, corners: &[[Vec3; 3]]) -> wgpu::Tlas {
+        let quick = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+        let mut world = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("corrode trace world"),
+            max_instances: 1,
+            flags: quick,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("corrode trace world"),
+            });
+        if corners.is_empty() {
+            encoder.build_acceleration_structures([], [&world]);
+            self.queue.submit([encoder.finish()]);
+            return world;
+        }
+        let points: Vec<[f32; 3]> = corners
+            .iter()
+            .flat_map(|triangle| triangle.map(|corner| corner.to_array()))
+            .collect();
+        let vertices = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("corrode trace world"),
+                contents: bytemuck::cast_slice(&points),
+                usage: wgpu::BufferUsages::BLAS_INPUT,
+            });
+        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: points.len() as u32,
+            index_format: None,
+            index_count: None,
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        };
+        let shape = self.device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some("corrode trace world"),
+                flags: quick,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: vec![size.clone()],
+            },
+        );
+        world[0] = Some(wgpu::TlasInstance::from_blas_untransformed(&shape));
+        let build = wgpu::BlasBuildEntry {
+            blas: &shape,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                size: &size,
+                vertex_buffer: &vertices,
+                first_vertex: 0,
+                vertex_stride: 12,
+                index_buffer: None,
+                first_index: None,
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        };
+        encoder.build_acceleration_structures([&build], [&world]);
+        self.queue.submit([encoder.finish()]);
+        world
     }
 
     fn target(&self, width: u32, height: u32) -> wgpu::Texture {

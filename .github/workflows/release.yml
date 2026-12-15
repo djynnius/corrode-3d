@@ -53,7 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p corrode-cli -p corrode-view
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p corrode -p corrode-view
       - run: scripts/package.sh ${{ matrix.target }}
         shell: bash
       - uses: actions/upload-artifact@v4

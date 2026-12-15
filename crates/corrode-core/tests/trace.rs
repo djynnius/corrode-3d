@@ -1111,3 +1111,50 @@ fn pictures_that_are_too_large_are_refused() {
     let values = tracer.read(&picture).unwrap();
     assert!((values[0] - 0.25).abs() < 1e-4, "{}", values[0]);
 }
+
+#[test]
+fn the_devices_own_ray_tracing_gives_the_same_picture() {
+    let Some(gpu) = open_gpu() else { return };
+    if !gpu.ray_tracing() {
+        eprintln!("skipped: opened without ray tracing (see CORRODE_RAY_TRACING)");
+        return;
+    }
+    let mut scene = Scene::demo();
+    // Something see-through, which needs hits beyond the first.
+    let glass = scene.add_material(Material {
+        base_color: [0.2, 0.6, 0.9, 0.4],
+        alpha_mode: corrode_core::scene::AlphaMode::Blend,
+        ..matte(0.5)
+    });
+    scene.add_mesh(
+        shapes::cuboid(0.6, 0.6, 0.6).with_material(glass),
+        Transform::from_translation(Vec3::new(0.0, 0.8, 1.2)),
+    );
+    let view = scene.view_from(scene.camera_nodes()[0]).unwrap();
+    let picture = |tracer: Tracer| {
+        let uploaded = tracer.upload(&scene).unwrap();
+        let mut picture = tracer.begin(96, 54).unwrap();
+        tracer.advance(
+            &mut picture,
+            &uploaded,
+            &view,
+            &TraceSettings::default(),
+            32,
+        );
+        tracer.read(&picture).unwrap()
+    };
+    let own = picture(Tracer::new(&gpu));
+    let ours = picture(Tracer::in_software(&gpu));
+    // The same random numbers follow the same paths, bar the odd ray that
+    // grazes an edge.
+    let (mut differing, mut total, mut gap) = (0, 0.0, 0.0);
+    for (a, b) in own.as_chunks::<4>().0.iter().zip(ours.as_chunks::<4>().0) {
+        let off: f32 = (0..3).map(|channel| (a[channel] - b[channel]).abs()).sum();
+        let light: f32 = b[..3].iter().sum();
+        differing += usize::from(off > light * 0.1 + 1e-3);
+        gap += a[..3].iter().sum::<f32>() - light;
+        total += light;
+    }
+    assert!(differing < 96 * 54 / 50, "{differing} pixels differ");
+    assert!((gap / total).abs() < 0.005, "{gap} of {total}");
+}

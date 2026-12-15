@@ -2374,3 +2374,75 @@ fn draws_plans_and_makes_shot_sheets() {
     assert!(std::path::Path::new(made[1]["file"].as_str().unwrap()).is_file());
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn usd_files_are_inspected_rendered_and_put_on_sets() {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../corrode-core/tests/usd/set.usdz"
+    );
+    let output = corrode(&["inspect", model, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json(&output);
+    assert_eq!(report["cameras"][0]["name"], "Cam");
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("animation")
+    );
+
+    // On a set it is an object like any other.
+    let project = example_project("usd-set", |project| {
+        let set = project["sets"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        set["objects"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "dressing", "type": "model", "file": "set.usdz", "position": [3, 0, -2],
+            }));
+    });
+    let folder = project.parent().unwrap().to_owned();
+    std::fs::copy(model, folder.join("set.usdz")).unwrap();
+    let output = corrode(&["validate", project.to_str().unwrap(), "--json"]);
+    assert!(output.status.success(), "{output:?}");
+
+    if can_render() {
+        let picture = folder.join("set.png");
+        let output = corrode(&[
+            "render",
+            model,
+            "-o",
+            picture.to_str().unwrap(),
+            "--width",
+            "160",
+            "--height",
+            "90",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let frame = Frame::from_png(&std::fs::read(&picture).unwrap()).unwrap();
+        let first = frame.pixel(0, 0);
+        assert!(
+            (0..160).any(|x| frame.pixel(x, 45) != first),
+            "an empty picture"
+        );
+
+        let picture = folder.join("1A.png");
+        let output = corrode(&[
+            "shot",
+            project.to_str().unwrap(),
+            "1A",
+            "-o",
+            picture.to_str().unwrap(),
+            "--height",
+            "90",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}

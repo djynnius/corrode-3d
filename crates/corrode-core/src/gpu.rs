@@ -85,6 +85,22 @@ impl std::error::Error for GpuError {
     }
 }
 
+/// Whether to open a device with its own ray tracing. `CORRODE_RAY_TRACING`
+/// set to `off` does without, and to `on` uses it even where it is done in
+/// software, which is slower than doing it ourselves.
+fn wants_ray_tracing(adapter: &wgpu::Adapter) -> bool {
+    let asked = std::env::var("CORRODE_RAY_TRACING").unwrap_or_default();
+    let is_wanted = match asked.as_str() {
+        "off" | "0" => false,
+        "on" | "1" => true,
+        _ => adapter.get_info().device_type != wgpu::DeviceType::Cpu,
+    };
+    is_wanted
+        && adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+}
+
 /// An open graphics device and the queue that feeds it.
 #[derive(Debug)]
 pub struct Gpu {
@@ -112,23 +128,52 @@ impl Gpu {
             .await
             .map_err(GpuError::NoAdapter)?;
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("corrode device"),
-                // Stay within what every backend offers, including phones
-                // and browsers, until a feature needs more.
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
-                ..Default::default()
-            })
-            .await
-            .map_err(GpuError::NoDevice)?;
+        // Stay within what every backend offers, including phones and
+        // browsers, until a feature needs more.
+        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        let plain = wgpu::DeviceDescriptor {
+            label: Some("corrode device"),
+            required_limits: limits.clone(),
+            ..Default::default()
+        };
+        // Ray tracing in hardware, where there is any. A device that says it
+        // has it and then will not open with it is opened without.
+        let opened = if wants_ray_tracing(&adapter) {
+            let limits = limits.using_acceleration_structure_values(adapter.limits());
+            let descriptor = wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                required_limits: limits,
+                // SAFETY: wgpu asks for this because its checks of these
+                // features are not finished. They are used in one place,
+                // `Tracer::hand_over` and its shader, with buffers sized
+                // from the triangles they hold and rays that are finite.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                ..plain.clone()
+            };
+            adapter.request_device(&descriptor).await.ok()
+        } else {
+            None
+        };
+        let (device, queue) = match opened {
+            Some(opened) => opened,
+            None => adapter
+                .request_device(&plain)
+                .await
+                .map_err(GpuError::NoDevice)?,
+        };
 
         Ok(Self {
             adapter,
             device,
             queue,
         })
+    }
+
+    /// Whether the device was opened with its own ray tracing.
+    pub fn ray_tracing(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
     }
 
     /// Details of the adapter this device was opened on.

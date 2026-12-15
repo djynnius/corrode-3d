@@ -4,7 +4,7 @@ A light, fast, physically grounded 3D renderer in Rust, built for film
 previsualisation and directed by AI agents rather than by clicking in an
 editor. See [PRD.md](PRD.md) for what it is meant to become.
 
-**Status: milestone 9, light and colour.** Corrode takes a project file that
+**Status: milestone 10, pipeline and API.** Corrode takes a project file that
 describes sets and shots in film terms ("medium close-up of MARA over JOE's
 shoulder, push in 40 cm"), works out exact cameras, answers questions about
 each shot without rendering it, and renders stills and an animatic. It
@@ -25,7 +25,8 @@ a camera can be solved from marks on a photograph; and each shot comes out
 as a sheet with its still, its numbers and a plan of the set. A project can
 be changed a little at a time by patch, figures sit, kneel, walk and run,
 cameras follow, crane and rack focus, and each scene is checked for whether
-its shots will cut together.
+its shots will cut together. Models come from glTF or USD, and the engine can
+be used from your own program in Rust or JavaScript.
 
 ## Install
 
@@ -52,7 +53,8 @@ corrode doctor
 
 ## Use
 
-Render a still of a glTF file (`.glb` or `.gltf`):
+Render a still of a glTF file (`.glb` or `.gltf`) or a USD file (`.usd`,
+`.usda`, `.usdc` or `.usdz`):
 
 ```sh
 corrode render scene.glb --output still.png
@@ -69,6 +71,26 @@ corrode render scene.glb -o still.png --exposure 1.5 --no-shadows
 corrode render --demo -o demo.png            # a small built-in scene
 corrode-view scene.glb                       # look at it in a window
 ```
+
+### USD files
+
+USD files are read without the USD library, wherever a glTF file is: by
+`render`, `inspect` and the viewer, and as an object's `file` on a set.
+
+- Sublayers, references, payloads, inherits, specializes and variants are put
+  together as USD says, across text, binary and zipped files.
+- Meshes (with face groups, holes and dented faces), the simple shapes, point
+  instancers, transforms of every kind, cameras, lights and dome lights come
+  across, at the scene's first moment, with its units and up axis.
+- `UsdPreviewSurface` materials come with their PNG and JPEG textures.
+
+Not read: animation, skeletons, curves and points, volumes, MaterialX and
+other shader networks, tiled (UDIM) textures, and value clips.
+Subdivision surfaces are shown as their cage. Lights with a size become
+points of the same strength, taking USD's unit of brightness to be the
+candela per square metre, so lights set by eye in another program may need
+their exposure changed. Files are never written. Each thing left out is
+listed as a warning.
 
 ### Projects and shots
 
@@ -357,10 +379,26 @@ nothing it does changes the project.
   one, so an agent can see what a person reviewing will see.
 - **Browser:** serve `dist/web` (see Building) with the project beside it
   and open `index.html?project=film.json`, or `?scene=set.glb`. Models must
-  be `.glb`. It needs a browser with WebGPU.
+  be `.glb` or `.usdz`. It needs a browser with WebGPU.
 - **Android:** the app plays the example film. To play your own, put
   `project.json` with its models and references in
   `Android/data/dev.corrode.view/files/`.
+
+### From your own program
+
+`crates/corrode-3d` is the engine as a library, with the same scenes,
+cameras, renderers and films in Rust and in JavaScript (on WebGPU, with
+TypeScript types). See [its README](crates/corrode-3d/README.md).
+
+```js
+const scene = new Scene();
+const ball = scene.addSphere(0.5, scene.addMaterial({ color: [0.8, 0.05, 0.05] }));
+const renderer = await Renderer.open(canvas);
+renderer.draw(scene, new Camera(2, 1.5, 4, 0, 0, 0));
+
+const film = await Film.open("film.json");
+renderer.drawShot(film, "1A", 30);
+```
 
 ### The camera
 
@@ -428,8 +466,10 @@ In the viewer, press R, click or tap to switch renderers; the reference
 picture builds up while you watch.
 
 It runs in an ordinary fragment shader with the scene held in textures, so
-it needs nothing a browser or a phone does not have, and uses no ray tracing
-hardware.
+it needs nothing a browser or a phone does not have. Where the graphics
+device has ray tracing of its own (through Vulkan, Direct3D 12 or Metal) that
+finds what each ray hits instead, and the pictures agree; `corrode doctor`
+says whether it is used, and `CORRODE_RAY_TRACING=off` does without.
 
 ### What the renderers do today
 
@@ -519,10 +559,11 @@ Known limits of the reference renderer: there is no denoiser, so bright
 reflections off metal onto other surfaces stay grainy for a long time;
 every surface is treated as two-sided; textures always repeat, and all of a
 scene's images are resized to one size; passes are taken through the middle
-of each pixel, without smoothing; the animatic uses the preview renderer; per-light passes and motion vectors are
-not written. It has been timed only on a software graphics device (about
-0.4 s a sample at 1920x1080), and the viewer's switch has not yet been tried
-on a real screen.
+of each pixel, without smoothing; the animatic uses the preview renderer. It has been timed only on a software
+graphics device (about 0.4 s a sample at 1920x1080). Ray tracing by the device
+has been tested there too, where it is slower and so left off; how much quicker
+it is on a graphics card has not been measured. The viewer's switch has not yet
+been tried on a real screen.
 
 ## Build from source
 
@@ -532,6 +573,7 @@ Needs a stable Rust toolchain and a C linker.
 cargo build --release          # corrode and corrode-view for this machine
 cargo test --workspace          # render tests need a graphics adapter
 scripts/build-web.sh           # browser viewer, into dist/web
+scripts/build-js.sh            # JavaScript library, into dist/js
 ```
 
 The Android APK is built with [cargo-apk](https://crates.io/crates/cargo-apk)
@@ -545,10 +587,11 @@ cargo apk build -p corrode-view --lib
 
 | Crate | Purpose |
 |---|---|
-| `crates/corrode-core` | Engine: scene, glTF import, preview and reference renderers, EXR writer, time. No windowing. |
+| `crates/corrode-core` | Engine: scene, glTF and USD import, preview and reference renderers, EXR writer, time. No windowing. |
 | `crates/corrode-film` | Film layer: projects, sets and shots, the shot grammar and framing solver, queries, filmbacks, storyboard panels, shot lists, comparing with references. |
-| `crates/corrode-cli` | The `corrode` command and its tool server. Every command accepts `--json`. |
+| `crates/corrode-cli` | Package `corrode`: the `corrode` command and its tool server. Every command accepts `--json`. |
 | `crates/corrode-view` | Viewer and player for desktop, Android and the browser. |
+| `crates/corrode-3d` | The library for other programs, in Rust and JavaScript. |
 
 ## Tests
 
@@ -566,6 +609,9 @@ an intended change to how things look, rewrite the stored pictures with
 
 The release workflow builds every target, writes checksums and publishes a
 GitHub release.
+
+The crates are ready for crates.io but are not on it yet. `cargo package
+--workspace` checks them all; `cargo publish --workspace` would publish them.
 
 To sign the Android APK with your own key, add two repository secrets:
 

@@ -53,7 +53,12 @@ jobs:
           # tests one at a time. A crash then also names the test at fault.
           echo "RUST_TEST_THREADS=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
-      - run: cargo run --locked -p corrode-cli -- doctor
+      # The software driver can trace rays itself, if slowly. Check that it
+      # finds the same things.
+      - name: Trace by the driver's own ray tracing
+        if: runner.os == 'Linux'
+        run: CORRODE_RAY_TRACING=on cargo test --locked -p corrode-core --test trace
+      - run: cargo run --locked -p corrode -- doctor
         continue-on-error: true
       - name: Keep the failed render for inspection
         if: failure()
@@ -73,9 +78,9 @@ jobs:
       - name: Install a software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - name: Open a device with no display and no GPU
-        run: cargo run --locked -p corrode-cli -- doctor --json
+        run: cargo run --locked -p corrode -- doctor --json
       - name: Render a still with no display and no GPU
-        run: cargo run --locked -p corrode-cli -- render --demo --output demo.png --json
+        run: cargo run --locked -p corrode -- render --demo --output demo.png --json
       - uses: actions/upload-artifact@v4
         with:
           name: headless-render

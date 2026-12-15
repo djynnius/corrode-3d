@@ -1,11 +1,14 @@
 [package]
-name = "corrode-cli"
-description = "Command-line front end for Corrode 3D."
+name = "corrode"
+description = "3D previsualisation for film from the command line: shots, storyboards, animatics and a tool server for agents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["film", "previs", "rendering", "storyboard", "3d"]
+categories = ["command-line-utilities", "rendering", "multimedia::video"]
 
 [[bin]]
 name = "corrode"

@@ -38,6 +38,8 @@ pub struct Doctor {
     can_render: bool,
     /// The adapter headless rendering would use.
     selected: Option<Adapter>,
+    /// Whether the reference renderer uses that adapter's own ray tracing.
+    ray_tracing: bool,
     /// Every adapter found on this machine.
     adapters: Vec<Adapter>,
     /// Why no device could be opened, when `can_render` is false.
@@ -47,7 +49,12 @@ pub struct Doctor {
 impl Report for Doctor {
     fn print_text(&self) {
         match (&self.selected, &self.error) {
-            (Some(adapter), _) => println!("Can render with {}.", adapter.describe()),
+            (Some(adapter), _) => {
+                println!("Can render with {}.", adapter.describe());
+                if self.ray_tracing {
+                    println!("The reference renderer uses its ray tracing.");
+                }
+            }
             (None, Some(error)) => println!("Cannot render: {error}."),
             (None, None) => println!("Cannot render."),
         }
@@ -76,12 +83,14 @@ pub fn run() -> Doctor {
         Ok(device) => Doctor {
             can_render: true,
             selected: Some(device.summary().into()),
+            ray_tracing: device.ray_tracing(),
             adapters,
             error: None,
         },
         Err(error) => Doctor {
             can_render: false,
             selected: None,
+            ray_tracing: false,
             adapters,
             error: Some(error.to_string()),
         },
