@@ -181,6 +181,10 @@ pub struct Light {
     /// Lux for a directional light, candela for point and spot lights.
     pub intensity: f32,
     pub kind: LightKind,
+    /// For a point or spot light: how its strength falls away from its
+    /// axis, as measured by its maker. `intensity` is then the strongest
+    /// it is in any direction, and a spot's cone is not used.
+    pub profile: Option<crate::ies::Profile>,
 }
 
 /// How a camera maps the scene onto the picture.
@@ -644,6 +648,7 @@ impl Scene {
         }
         self.add_light(
             Light {
+                profile: None,
                 name: Some("default key light".into()),
                 color: [1.0, 0.98, 0.95],
                 intensity: 3.0,
@@ -699,6 +704,7 @@ impl Scene {
         );
         scene.add_light(
             Light {
+                profile: None,
                 name: Some("key".into()),
                 color: [1.0, 0.96, 0.9],
                 intensity: 3.0,

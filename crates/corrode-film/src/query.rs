@@ -230,6 +230,10 @@ pub fn report(
                         let fade = ((along - outer) / (inner - outer).max(1e-3)).clamp(0.0, 1.0);
                         strength *= fade * fade;
                     }
+                    if let Some(profile) = &light.profile {
+                        let along = (-offset / distance).dot(light.direction);
+                        strength *= profile.at(along.clamp(-1.0, 1.0).acos());
+                    }
                     (offset / distance, distance, strength)
                 }
             };
@@ -494,6 +498,94 @@ mod tests {
             .unwrap();
         assert_eq!(off.incident_lux, 0.0);
         assert_eq!(off.key, None);
+    }
+
+    #[test]
+    fn a_light_with_an_ies_file_is_metered_by_its_measured_spread() {
+        // 1000 cd along the axis, falling evenly to nothing at 60 degrees.
+        let lamp = "TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 0\n0 60 90\n0\n1000 0 0\n";
+        let read = |name: &str| match name {
+            "lamps/down.ies" => Ok(lamp.as_bytes().to_vec()),
+            "lamps/bad.ies" => Ok(b"not a lamp".to_vec()),
+            other => Err(format!("there is no {other}")),
+        };
+        let build = |light: &str| {
+            let text = format!(
+                r#"{{"corrode": 1, "name": "t", "picture": {{"width": 1920, "height": 1080}},
+                "camera": {{"filmback": "full-frame", "lens_mm": 50}},
+                "sets": {{"s": {{
+                    "surroundings": {{"sky": [0, 0, 0], "ground": [0, 0, 0]}},
+                    "objects": [
+                        {{"id": "floor", "type": "floor", "size": [40, 40]}},
+                        {{"id": "MARA", "type": "figure", "height": 1.7}}],
+                    "lights": [{{"id": "lamp", "position": [0, 1.5912, 2], {light}}}]}}}},
+                "sequences": [{{"name": "a", "scenes": [{{"name": "1", "set": "s", "shots": [
+                    {{"id": "1", "subject": "MARA", "size": "medium"}}]}}]}}]}}"#
+            );
+            let project = Project::from_json(&text).map_err(|problems| problems.join("; "))?;
+            let entry = project.shots()[0];
+            let mut stage = Stage::build_from(&project.sets["s"], &read)?;
+            stage.pose(entry.shot, 0.0);
+            let camera = ShotCamera::resolve(&project, entry.shot, &stage).unwrap();
+            let lux = report(&project, &entry, &stage, &camera, 0)
+                .exposure
+                .unwrap()
+                .incident_lux;
+            Ok::<f64, String>(lux)
+        };
+        let file = r#""ies": "lamps/down.ies""#;
+        // On the axis, two metres off: 1000 / 4.
+        let on = build(&format!(r#""type": "spot", "aim": [0, 1.5912, 0], {file}"#)).unwrap();
+        assert!(close(on, 250.0, 0.01), "{on}");
+        // Thirty degrees off the axis the lamp gives half as much.
+        let aside = r#""aim": [1.1547, 1.5912, 0]"#;
+        let off = build(&format!(r#""type": "point", {aside}, {file}"#)).unwrap();
+        assert!(close(off, 125.0, 0.3), "{off}");
+        // A peak can be given, or the whole output.
+        let dimmed = build(&format!(
+            r#""type": "point", {aside}, {file}, "candela": 400"#
+        ));
+        assert!(close(dimmed.unwrap(), 50.0, 0.15));
+        let lumens = corrode_core::ies::Photometry::parse(lamp).unwrap().lumens();
+        let doubled = build(&format!(
+            r#""type": "point", {aside}, {file}, "lumens": {}"#,
+            lumens * 2.0
+        ));
+        assert!(close(doubled.unwrap(), 250.0, 0.6));
+        // With nowhere to aim it shines straight down, past her.
+        let down = build(&format!(
+            r#""type": "point", "aim": [0, 1.5912, 2], {file}"#
+        ));
+        assert_eq!(down.unwrap(), 0.0);
+
+        for (light, expected) in [
+            (
+                r#""type": "point", "ies": "lamps/none.ies""#,
+                "light \"lamp\": lamps/none.ies: there is no lamps/none.ies",
+            ),
+            (
+                r#""type": "point", "ies": "lamps/bad.ies""#,
+                "light \"lamp\": lamps/bad.ies: this is not an IES file",
+            ),
+            (
+                r#""type": "sun", "lux": 5, "aim": [0, 0, 0], "ies": "lamps/down.ies""#,
+                "a sun cannot take an \"ies\" file",
+            ),
+            (
+                r#""type": "spot", "aim": [0, 0, 0], "cone_deg": 30, "ies": "lamps/down.ies""#,
+                "give \"ies\" or \"cone_deg\", not both",
+            ),
+            (
+                r#""type": "point", "candela": 0, "ies": "lamps/down.ies""#,
+                "must be greater than 0",
+            ),
+        ] {
+            let problem = build(light).unwrap_err();
+            assert!(
+                problem.contains(expected),
+                "wanted {expected:?} in {problem:?}"
+            );
+        }
     }
 
     #[test]

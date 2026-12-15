@@ -18,7 +18,8 @@ struct Light {
     range: f32,
     // Colour multiplied by intensity.
     color: vec3<f32>,
-    pad: f32,
+    // Which measured profile shapes the light, counting from 1, or 0.
+    profile: f32,
     // Scale and offset that turn the cosine of the angle from a spot light's
     // axis into its falloff.
     cone: vec4<f32>,
@@ -39,6 +40,8 @@ struct Frame {
     shadow_texel: f32,
     // Distance in metres to move along the normal before looking up a shadow.
     shadow_offset: f32,
+    // Up to four measured light profiles, 64 steps each.
+    profiles: array<vec4<f32>, 64>,
     lights: array<Light, MAX_LIGHTS>,
 }
 
@@ -87,6 +90,21 @@ struct VertexOutput {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+}
+
+// How much of a measured light's peak strength goes the way of a surface.
+// `along_axis` is the cosine of the angle from the light's axis.
+fn profile_share(light: Light, along_axis: f32) -> f32 {
+    let place = acos(clamp(along_axis, -1.0, 1.0)) * light.cone.z;
+    if (place > 63.0) {
+        return 0.0;
+    }
+    let below = min(u32(place), 62u);
+    let part = place - f32(below);
+    let first = (u32(light.profile) - 1u) * 64u + below;
+    let a = frame.profiles[first / 4u][first % 4u];
+    let b = frame.profiles[(first + 1u) / 4u][(first + 1u) % 4u];
+    return mix(a, b, part);
 }
 
 @vertex
@@ -226,6 +244,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loc
                 let along_axis = dot(light.direction, -to_light);
                 let cone = clamp(along_axis * light.cone.x + light.cone.y, 0.0, 1.0);
                 arriving *= cone * cone;
+            }
+            if (light.profile > 0.5) {
+                arriving *= profile_share(light, dot(light.direction, -to_light));
             }
         }
 

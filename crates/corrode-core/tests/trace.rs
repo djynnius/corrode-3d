@@ -141,6 +141,7 @@ fn head_on(albedo: f32, illuminance: f32) -> f32 {
 
 fn sun(illuminance: f32) -> Light {
     Light {
+        profile: None,
         name: None,
         color: [1.0; 3],
         intensity: illuminance,
@@ -181,6 +182,7 @@ fn point_and_spot_lights_match_the_calculation() {
     // 100 candela two metres up gives 25 lux straight below.
     scene.add_light(
         Light {
+            profile: None,
             name: None,
             color: [1.0; 3],
             intensity: 100.0,
@@ -194,6 +196,7 @@ fn point_and_spot_lights_match_the_calculation() {
     let mut scene = floor_scene(matte(0.5));
     scene.add_light(
         Light {
+            profile: None,
             name: None,
             color: [1.0; 3],
             intensity: 100.0,
@@ -209,6 +212,57 @@ fn point_and_spot_lights_match_the_calculation() {
     assert_near(picture.mean(31, 31, 2), head_on(0.5, 25.0), 0.01, "spot");
     // Outside the cone, which is 0.62 m across on the floor, it is dark.
     assert_eq!(picture.pixel(56, 32)[0], 0.0);
+}
+
+#[test]
+fn a_measured_light_falls_away_from_its_axis_as_its_file_says() {
+    let Some(gpu) = open_gpu() else { return };
+    // 1000 cd straight down, falling evenly to nothing at 60 degrees.
+    let text = "TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 0\n0 60 90\n0\n1000 0 0\n";
+    let (peak, profile) = corrode_core::ies::Photometry::parse(text)
+        .unwrap()
+        .profile()
+        .unwrap();
+    let mut scene = floor_scene(matte(0.5));
+    scene.add_light(
+        Light {
+            name: None,
+            color: [1.0; 3],
+            intensity: peak as f32,
+            kind: LightKind::Point { range: None },
+            profile: Some(profile),
+        },
+        // 0.8 m up, shining straight down.
+        Transform::looking_at(Vec3::new(0.0, 0.8, 0.0), Vec3::ZERO, Vec3::Z),
+    );
+    let traced = trace(&gpu, &scene, direct_only(), 16, 64);
+    let developed = develop(&gpu, &scene, direct_only(), 16, 64);
+    let previewed = preview(&gpu, &scene, 64);
+    // Straight below, 30 degrees off the axis, and outside the light.
+    for (angle, share) in [(0.0_f32, 1.0_f32), (30.0, 0.5), (62.0, 0.0)] {
+        let angle = angle.to_radians();
+        let distance = 0.8 / angle.cos();
+        let illuminance = 1000.0 * share / (distance * distance) * angle.cos();
+        // The floor is four metres across the 64 pixels.
+        let x = ((0.8 * angle.tan() + 2.0) / 4.0 * 64.0) as u32;
+        let expected = head_on(0.5, illuminance);
+        assert_near(
+            traced.mean(x, 31, 1),
+            expected,
+            0.06 * expected + 1e-3,
+            "measured light",
+        );
+        let at = ((31 * 64 + x) * 4) as usize;
+        let (seen, wanted) = (linear(previewed.rgba[at]), linear(developed.rgba[at]));
+        assert!(
+            (seen - wanted).abs() < 0.03 * wanted + 0.004,
+            "the preview shows {seen} where the tracer shows {wanted}"
+        );
+    }
+    // Without the profile the light is as strong everywhere.
+    scene.lights[0].profile = None;
+    let even = trace(&gpu, &scene, direct_only(), 16, 64);
+    assert!(even.mean(56, 31, 1) > 10.0 * traced.mean(56, 31, 1) + 1.0);
 }
 
 #[test]

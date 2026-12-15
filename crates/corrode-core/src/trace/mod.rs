@@ -94,6 +94,7 @@ struct TraceUniform {
     working_from_rec709: [[f32; 4]; 3],
     /// x: how many times narrower the lens opening is across than up.
     lens_shape: [f32; 4],
+    profiles: [[f32; 4]; crate::render::PROFILE_ROWS],
     lights: [LightUniform; MAX_LIGHTS],
 }
 
@@ -686,6 +687,7 @@ impl Tracer {
                     &color::REC709,
                 )),
                 lights,
+                profiles: packed.profiles,
                 ..TraceUniform::zeroed()
             },
             stats: TraceStats {

@@ -33,7 +33,8 @@ struct Light {
     range: f32,
     // Colour multiplied by intensity.
     color: vec3<f32>,
-    pad: f32,
+    // Which measured profile shapes the light, counting from 1, or 0.
+    profile: f32,
     cone: vec4<f32>,
 }
 
@@ -65,6 +66,8 @@ struct Trace {
     working_from_rec709: mat3x3<f32>,
     // x: how many times narrower the lens opening is across than up.
     lens_shape: vec4<f32>,
+    // Up to four measured light profiles, 64 steps each.
+    profiles: array<vec4<f32>, 64>,
     lights: array<Light, MAX_LIGHTS>,
 }
 
@@ -78,6 +81,21 @@ struct Trace {
 
 // The average of the paths so far.
 @group(1) @binding(0) var average_so_far: texture_2d<f32>;
+
+// How much of a measured light's peak strength goes the way of a surface.
+// `along_axis` is the cosine of the angle from the light's axis.
+fn profile_share(light: Light, along_axis: f32) -> f32 {
+    let place = acos(clamp(along_axis, -1.0, 1.0)) * light.cone.z;
+    if (place > 63.0) {
+        return 0.0;
+    }
+    let below = min(u32(place), 62u);
+    let part = place - f32(below);
+    let first = (u32(light.profile) - 1u) * 64u + below;
+    let a = trace.profiles[first / 4u][first % 4u];
+    let b = trace.profiles[(first + 1u) / 4u][(first + 1u) % 4u];
+    return mix(a, b, part);
+}
 
 @vertex
 fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -473,6 +491,9 @@ fn direct(surface: Surface, view: vec3<f32>, alone: bool, rng: ptr<function, u32
                 let along_axis = dot(light.direction, -to_light);
                 let cone = clamp(along_axis * light.cone.x + light.cone.y, 0.0, 1.0);
                 arriving *= cone * cone;
+            }
+            if (light.profile > 0.5) {
+                arriving *= profile_share(light, dot(light.direction, -to_light));
             }
         }
         let n_dot_l = dot(surface.normal, to_light);

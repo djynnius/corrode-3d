@@ -163,7 +163,8 @@ pub(crate) struct LightUniform {
     pub(crate) direction: [f32; 3],
     pub(crate) range: f32,
     pub(crate) color: [f32; 3],
-    pub(crate) pad: f32,
+    /// Which measured profile shapes the light, counting from 1, or 0.
+    pub(crate) profile: f32,
     pub(crate) cone: [f32; 4],
 }
 
@@ -181,6 +182,7 @@ struct FrameUniform {
     shadow_texel: f32,
     shadow_offset: f32,
     pad: [f32; 3],
+    profiles: [[f32; 4]; PROFILE_ROWS],
     lights: [LightUniform; MAX_LIGHTS],
 }
 
@@ -263,6 +265,7 @@ pub struct SceneGpu {
     materials: Vec<wgpu::BindGroup>,
     objects: wgpu::BindGroup,
     lights: Vec<LightUniform>,
+    profiles: [[f32; 4]; PROFILE_ROWS],
     /// Index into `lights` of the light that casts shadows, with the way it
     /// travels.
     shadow_light: Option<(usize, Vec3)>,
@@ -341,12 +344,20 @@ pub(crate) struct PackedLights {
     /// The light that casts shadows in the preview renderer, and the way
     /// it shines.
     pub(crate) shadow_light: Option<(usize, Vec3)>,
+    /// The lights' measured profiles, one after another.
+    pub(crate) profiles: [[f32; 4]; PROFILE_ROWS],
 }
+
+/// How many different measured profiles one scene's lights may have. A
+/// light whose profile is one too many shines as it would without it.
+pub const MAX_PROFILES: usize = 4;
+pub(crate) const PROFILE_ROWS: usize = MAX_PROFILES * crate::ies::PROFILE_SAMPLES / 4;
 
 pub(crate) fn pack_lights(scene: &Scene, world: &[Mat4]) -> PackedLights {
     let mut lights = Vec::new();
     let mut dropped = 0;
     let mut shadow_light: Option<(usize, Vec3, f32)> = None;
+    let mut profiles: Vec<crate::ies::Profile> = Vec::new();
     for (node, matrix) in scene.nodes.iter().zip(world) {
         let Some(light) = node.light.and_then(|index| scene.lights.get(index)) else {
             continue;
@@ -378,19 +389,46 @@ pub(crate) fn pack_lights(scene: &Scene, world: &[Mat4]) -> PackedLights {
                 (2, range, [scale, -outer_cone.cos() * scale, 0.0, 0.0])
             }
         };
+        // A measured light is a point light shaped by its profile.
+        let (mut kind, mut cone, mut profile_slot) = (kind, cone, 0.0);
+        if let Some(profile) = light.profile.filter(|_| kind != 0) {
+            let slot = profiles
+                .iter()
+                .position(|known| *known == profile)
+                .or_else(|| {
+                    (profiles.len() < MAX_PROFILES).then(|| {
+                        profiles.push(profile);
+                        profiles.len() - 1
+                    })
+                });
+            if let Some(slot) = slot {
+                kind = 1;
+                let steps = (crate::ies::PROFILE_SAMPLES - 1) as f32;
+                cone = [0.0, 0.0, steps / profile.max_angle.max(1e-3), 0.0];
+                profile_slot = (slot + 1) as f32;
+            }
+        }
         lights.push(LightUniform {
             position: matrix.transform_point3(Vec3::ZERO).to_array(),
             kind,
             direction: direction.to_array(),
             range: range.unwrap_or(0.0),
             color: color.to_array(),
-            pad: 0.0,
+            profile: profile_slot,
             cone,
         });
+    }
+    let mut table = [[0.0; 4]; PROFILE_ROWS];
+    for (slot, profile) in profiles.iter().enumerate() {
+        for (index, sample) in profile.samples.iter().enumerate() {
+            let place = slot * crate::ies::PROFILE_SAMPLES + index;
+            table[place / 4][place % 4] = *sample;
+        }
     }
     PackedLights {
         lights,
         dropped,
+        profiles: table,
         shadow_light: shadow_light.map(|(index, direction, _)| (index, direction)),
     }
 }
@@ -1083,6 +1121,7 @@ impl Renderer {
             lights,
             dropped: lights_dropped,
             shadow_light,
+            profiles,
         } = pack_lights(scene, &world);
 
         let bounds = scene.bounds();
@@ -1096,6 +1135,7 @@ impl Renderer {
             radius: bounds.map_or(1.0, |bounds| bounds.radius().max(1e-3)),
             environment: scene.environment,
             lights_dropped,
+            profiles,
         }
     }
 
@@ -1274,6 +1314,7 @@ impl Renderer {
             // One and a half texels, in metres.
             shadow_offset: scene.radius * 2.0 * texel * 1.5,
             pad: [0.0; 3],
+            profiles: scene.profiles,
             lights,
         };
 

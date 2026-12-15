@@ -584,6 +584,7 @@ mod web {
                     .iter()
                     .filter_map(|object| object.file.as_deref()),
             );
+            names.extend(set.lights.iter().filter_map(|light| light.ies.as_deref()));
         }
         let mut pictures: Vec<&str> = project.references.iter().map(|r| r.file.as_str()).collect();
         for entry in project.shots() {

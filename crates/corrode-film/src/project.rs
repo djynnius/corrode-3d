@@ -380,6 +380,14 @@ pub struct LightSpec {
     /// Full width of a spot light's cone.
     #[serde(default)]
     pub cone_deg: Option<f32>,
+    /// For a point or spot light: an IES file from the lamp's maker, a
+    /// path relative to the project file. The light then shines towards
+    /// `aim` (straight down if there is none) with the spread the file
+    /// gives, and as strongly, unless `candela` gives its peak or
+    /// `lumens` its whole output. The spread is taken as the same all the
+    /// way round the axis.
+    #[serde(default)]
+    pub ies: Option<String>,
 }
 
 /// Something to work from: a storyboard panel, a photograph, a frame of
@@ -1030,10 +1038,36 @@ impl LightSpec {
             LightType::Sun if self.position == self.aim => {
                 "a sun needs \"position\" and \"aim\" to differ, to give its direction"
             }
-            LightType::Point | LightType::Spot if !(given(self.candela) || given(self.lumens)) => {
+            LightType::Sun if self.ies.is_some() => {
+                "a sun cannot take an \"ies\" file; make it a point or spot light"
+            }
+            _ if self
+                .ies
+                .as_deref()
+                .is_some_and(|file| file.trim().is_empty()) =>
+            {
+                "\"ies\" is empty"
+            }
+            LightType::Point | LightType::Spot
+                if self.ies.is_some()
+                    && (self
+                        .candela
+                        .is_some_and(|value| !(value > 0.0 && value.is_finite()))
+                        || self
+                            .lumens
+                            .is_some_and(|value| !(value > 0.0 && value.is_finite()))) =>
+            {
+                "\"candela\" or \"lumens\" with an \"ies\" file must be greater than 0"
+            }
+            LightType::Spot if self.ies.is_some() && self.cone_deg.is_some() => {
+                "give \"ies\" or \"cone_deg\", not both: the file gives the spread"
+            }
+            LightType::Point | LightType::Spot
+                if self.ies.is_none() && !(given(self.candela) || given(self.lumens)) =>
+            {
                 "needs \"candela\" or \"lumens\" (a 60 W household bulb gives about 800 lumens)"
             }
-            LightType::Spot if self.position == self.aim => {
+            LightType::Spot if self.ies.is_none() && self.position == self.aim => {
                 "a spot needs \"position\" and \"aim\" to differ, to give its direction"
             }
             LightType::Spot

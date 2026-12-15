@@ -50,6 +50,8 @@ pub struct StageLight {
     /// Cosines of the half-angles where a spot is at full strength and
     /// where it ends.
     pub cone: Option<(f32, f32)>,
+    /// How a measured light falls away from its axis.
+    pub profile: Option<corrode_core::ies::Profile>,
 }
 
 /// A set ready to film.
@@ -323,7 +325,7 @@ impl Stage {
             stage.add_object(object, folder)?;
         }
         for light in &set.lights {
-            stage.add_light(light);
+            stage.add_light(light, folder)?;
         }
         if let Some(sun) = &set.surroundings.sun {
             stage.add_daylight(sun, &set.surroundings)?;
@@ -526,7 +528,7 @@ impl Stage {
         let daylight = corrode_core::sun::clear_sky(at.elevation_deg);
         let to_sun = at.direction(sun.north_deg);
         if daylight.sun_lux > 0.0 {
-            self.add_light(&LightSpec {
+            self.add_plain_light(&LightSpec {
                 id: "sun".into(),
                 kind: LightType::Sun,
                 position: (to_sun * 100.0).to_array(),
@@ -537,7 +539,8 @@ impl Stage {
                 kelvin: None,
                 color: Some(daylight.sun_color),
                 cone_deg: None,
-            });
+                ies: None,
+            })?;
         } else {
             self.warnings.push(format!(
                 "the sun is {:.1} degrees below the horizon then, so only the sky lights the set",
@@ -565,7 +568,79 @@ impl Stage {
         Ok(())
     }
 
-    fn add_light(&mut self, spec: &LightSpec) {
+    /// Add a light, reading its IES file if it has one.
+    fn add_light(&mut self, spec: &LightSpec, folder: Models<'_>) -> Result<(), String> {
+        let Some(file) = spec.ies.as_deref() else {
+            return self.add_plain_light(spec);
+        };
+        let wrong = |problem: String| format!("light \"{}\": {file}: {problem}", spec.id);
+        let bytes = match folder {
+            Models::Folder(folder) => std::fs::read(folder.join(file))
+                .map_err(|error| wrong(format!("cannot be read: {error}")))?,
+            Models::Read(read) => read(file).map_err(wrong)?,
+        };
+        let lamp = corrode_core::ies::Photometry::parse(&String::from_utf8_lossy(&bytes))
+            .map_err(wrong)?;
+        let (peak, profile) = lamp.profile().map_err(wrong)?;
+        let candela = match (spec.candela, spec.lumens) {
+            (Some(candela), _) => f64::from(candela),
+            (None, Some(lumens)) => peak * f64::from(lumens) / lamp.lumens().max(1e-9),
+            (None, None) => peak,
+        };
+        let position = Vec3::from(spec.position);
+        let direction = (Vec3::from(spec.aim) - position).normalize_or(Vec3::NEG_Y);
+        // Straight down has no side to call up.
+        let up = if direction.cross(Vec3::Y).length() < 1e-3 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let color = match (spec.color, spec.kelvin) {
+            (Some(color), _) => color,
+            (None, Some(kelvin)) => color::rec709_from_kelvin(f64::from(kelvin)),
+            (None, None) => [1.0; 3],
+        };
+        let node = self.scene.add_light(
+            Light {
+                name: Some(spec.id.clone()),
+                color,
+                intensity: candela as f32,
+                kind: LightKind::Point { range: None },
+                profile: Some(profile),
+            },
+            Transform::looking_at(position, position + direction, up),
+        );
+        self.scene.nodes[node].name = Some(spec.id.clone());
+        self.lights.push(StageLight {
+            id: spec.id.clone(),
+            kind: spec.kind,
+            position,
+            direction,
+            intensity: candela as f32,
+            color,
+            cone: None,
+            profile: Some(profile),
+        });
+        let mut different: Vec<&corrode_core::ies::Profile> = Vec::new();
+        for light in &self.lights {
+            if let Some(profile) = &light.profile
+                && !different.contains(&profile)
+            {
+                different.push(profile);
+            }
+        }
+        if different.len() > corrode_core::render::MAX_PROFILES {
+            return Err(format!(
+                "light \"{}\": a set can have lights from {} different IES files, and this is \
+                 one more",
+                spec.id,
+                corrode_core::render::MAX_PROFILES
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_plain_light(&mut self, spec: &LightSpec) -> Result<(), String> {
         let position = Vec3::from(spec.position);
         let direction = (Vec3::from(spec.aim) - position).normalize_or(Vec3::NEG_Y);
         let color = match (spec.color, spec.kelvin) {
@@ -607,6 +682,7 @@ impl Stage {
         };
         let node = self.scene.add_light(
             Light {
+                profile: None,
                 name: Some(spec.id.clone()),
                 color,
                 intensity,
@@ -623,7 +699,9 @@ impl Stage {
             intensity,
             color,
             cone,
+            profile: None,
         });
+        Ok(())
     }
 
     /// Put every object where the shot has it at a frame of the shot.

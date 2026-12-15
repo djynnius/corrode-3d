@@ -112,6 +112,7 @@ fn head_on(albedo: f32, illuminance: f32) -> f32 {
 
 fn sun(illuminance: f32) -> Light {
     Light {
+        profile: None,
         name: None,
         color: [1.0; 3],
         intensity: illuminance,
@@ -199,6 +200,7 @@ fn point_light_falls_off_with_the_square_of_distance() {
         let mut scene = floor_scene(matte(0.5));
         scene.add_light(
             Light {
+                profile: None,
                 name: None,
                 color: [1.0; 3],
                 intensity: candela,
@@ -219,6 +221,7 @@ fn spot_light_is_dark_outside_its_cone() {
     let mut scene = floor_scene(matte(0.5));
     scene.add_light(
         Light {
+            profile: None,
             name: None,
             color: [1.0; 3],
             intensity: PI * 4.0,

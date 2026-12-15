@@ -145,6 +145,7 @@ fn convert(
     if let Some(lights) = document.lights() {
         scene.lights = lights
             .map(|light| Light {
+                profile: None,
                 name: light.name().map(str::to_owned),
                 color: light.color(),
                 intensity: light.intensity(),
@@ -590,6 +591,7 @@ mod tests {
         assert_eq!(
             scene.lights[0],
             Light {
+                profile: None,
                 name: None,
                 color: [1.0, 0.5, 0.25],
                 intensity: 40.0,
