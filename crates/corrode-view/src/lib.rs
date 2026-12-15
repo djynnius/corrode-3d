@@ -41,7 +41,7 @@ pub fn example() -> Player {
     Player::film(project, Files::Held(Default::default()))
 }
 
-/// Open a project (`.json`) or a scene (`.gltf` or `.glb`) from a file.
+/// Open a project (`.json`) or a scene (glTF or USD) from a file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open(path: &std::path::Path) -> Result<Player, String> {
     let is_project = path
@@ -63,7 +63,7 @@ pub fn open(path: &std::path::Path) -> Result<Player, String> {
         };
         Ok(Player::film(project, Files::Folder(folder)))
     } else {
-        let imported = corrode_core::gltf_import::load(path).map_err(|error| error.to_string())?;
+        let imported = corrode_core::import::load(path).map_err(|error| error.to_string())?;
         for warning in &imported.warnings {
             log::warn!("{warning}");
         }
@@ -561,7 +561,7 @@ mod web {
         };
         if let Some(scene) = asked_for(&search, "scene") {
             let bytes = fetch(&absolute(&scene, &page)?).await?;
-            let imported = corrode_core::gltf_import::load_slice(&bytes)
+            let imported = corrode_core::import::load_slice(&bytes)
                 .map_err(|error| format!("{scene}: {error}"))?;
             return Ok(Some(Player::scene(imported.scene)));
         }

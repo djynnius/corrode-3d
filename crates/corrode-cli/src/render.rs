@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use corrode_core::camera::{ExposureSettings, Filmback, Focus, shutter_seconds};
 use corrode_core::color::Display;
-use corrode_core::gltf_import;
 use corrode_core::gpu::{self, Gpu};
+use corrode_core::import;
 use corrode_core::render::{Exposure, PICTURE_FORMAT, RenderSettings, Renderer, ToneMapping};
 use corrode_core::scene::{Projection, Scene, View};
 use serde::Serialize;
@@ -328,7 +328,7 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
     let started = Instant::now();
     let (mut scene, mut warnings) = match &args.input {
         Some(input) => {
-            let imported = gltf_import::load(input).map_err(|error| error.to_string())?;
+            let imported = import::load(input).map_err(|error| error.to_string())?;
             (imported.scene, imported.warnings)
         }
         None => (Scene::demo(), Vec::new()),
@@ -344,7 +344,7 @@ pub fn run(args: &RenderArgs) -> Result<Rendered, String> {
         map.turn = args.hdri_turn.to_radians();
         map.strength = args.hdri_strength;
         scene.sky_map = Some(map);
-    } else if scene.add_default_light_if_unlit() {
+    } else if scene.sky_map.is_none() && scene.add_default_light_if_unlit() {
         // A panorama is light enough on its own.
         warnings.push("the scene has no lights; a default key light was added".into());
     }

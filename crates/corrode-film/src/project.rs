@@ -1299,7 +1299,7 @@ impl Object {
                 "\"height\" must be greater than 0"
             }
             ObjectType::Model if self.file.is_none() => {
-                "a model needs \"file\", the path of a .glb or .gltf file"
+                "a model needs \"file\", the path of a glTF or USD file"
             }
             ObjectType::Model if self.scale.is_some() && !good(self.scale) => {
                 "\"scale\" must be greater than 0"

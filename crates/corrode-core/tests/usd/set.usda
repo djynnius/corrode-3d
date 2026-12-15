@@ -1,0 +1,102 @@
+#usda 1.0
+(
+    endTimeCode = 24
+    metersPerUnit = 0.01
+    startTimeCode = 1
+    subLayers = [
+        @./dress.usda@
+    ]
+    upAxis = "Z"
+)
+
+over "World"
+{
+    def Xform "Chair0" (
+        prepend payload = @./chair.usdc@
+    )
+    {
+        float3 xformOp:rotateXYZ = (0, 0, 0)
+        float3 xformOp:scale = (1, 1, 1)
+        double3 xformOp:translate = (0, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:scale"]
+    }
+
+    def Xform "Chair1" (
+        prepend references = @./chair.usdc@
+        variants = {
+            string back = "high"
+        }
+    )
+    {
+        float3 xformOp:rotateXYZ = (5, 10, 90)
+        float3 xformOp:scale = (1, 1, 1.5)
+        double3 xformOp:translate = (100, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:scale"]
+    }
+
+    def Xform "Chair2" (
+        prepend references = @./chair.usdc@
+    )
+    {
+        float3 xformOp:rotateXYZ = (10, 20, 180)
+        float3 xformOp:scale = (1, 1, 2)
+        double3 xformOp:translate.timeSamples = {
+            1: (201, 30, 0),
+            2: (202, 30, 0),
+            3: (203, 30, 0),
+            4: (204, 30, 0),
+            5: (205, 30, 0),
+            6: (206, 30, 0),
+            7: (207, 30, 0),
+            8: (208, 30, 0),
+            9: (209, 30, 0),
+            10: (210, 30, 0),
+            11: (211, 30, 0),
+            12: (212, 30, 0),
+            13: (213, 30, 0),
+            14: (214, 30, 0),
+            15: (215, 30, 0),
+            16: (216, 30, 0),
+            17: (217, 30, 0),
+            18: (218, 30, 0),
+            19: (219, 30, 0),
+            20: (220, 30, 0),
+            21: (221, 30, 0),
+            22: (222, 30, 0),
+            23: (223, 30, 0),
+            24: (224, 30, 0),
+        }
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:scale"]
+
+        over "Back" (
+            active = false
+        )
+        {
+        }
+    }
+
+    def Cube "Hidden"
+    {
+        double size = 9999
+        token visibility = "invisible"
+    }
+
+    def Camera "Cam"
+    {
+        float2 clippingRange = (5, 10000)
+        float focalLength = 35
+        float horizontalAperture = 24
+        float verticalAperture = 13.365
+        matrix4d xformOp:transform = ( (0.8574929257125443, 0.5144957554275265, 0, 0), (-0.21946418607481843, 0.3657736434580307, 0.9044584638234943, -0), (0.4653400405976888, -0.7755667343294813, 0.4265617038812147, 0), (349.99999999999994, -379.9999999999999, 239.99999999999994, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:intensity = 3
+        bool inputs:normalize = 1
+        float3 xformOp:rotateXYZ = (40, 10, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+}
+

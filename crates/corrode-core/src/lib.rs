@@ -16,6 +16,7 @@ pub mod gltf_import;
 pub mod gpu;
 pub mod grade;
 pub mod ies;
+pub mod import;
 pub mod motion;
 pub mod render;
 pub mod scene;
@@ -24,6 +25,7 @@ pub mod sky;
 pub mod sun;
 pub mod time;
 pub mod trace;
+pub mod usd;
 
 pub use glam;
 pub use wgpu;

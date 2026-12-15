@@ -596,7 +596,11 @@ const TOOLS: &[Tool] = &[
         name: "corrode_inspect",
         about: "Describe what a glTF file holds (meshes, materials, cameras, lights, size) without rendering it.",
         command: &["inspect"],
-        fields: &[must("input", Kind::Text, "A .gltf or .glb file.")],
+        fields: &[must(
+            "input",
+            Kind::Text,
+            "A glTF (.gltf, .glb) or USD (.usd, .usda, .usdc, .usdz) file.",
+        )],
         writes: Writes::Nothing,
         size: &[],
     },
@@ -608,7 +612,7 @@ const TOOLS: &[Tool] = &[
             bare(
                 "input",
                 Kind::Text,
-                "A .gltf or .glb file. Leave out with demo.",
+                "A glTF (.gltf, .glb) or USD (.usd, .usda, .usdc, .usdz) file. Leave out with demo.",
             ),
             may(
                 "demo",

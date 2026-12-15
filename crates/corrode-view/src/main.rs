@@ -6,7 +6,7 @@
 const HELP: &str = "\
 Usage: corrode-view [FILE] [OPTIONS]
 
-Plays a project (.json) shot by shot, or shows a glTF scene (.gltf, .glb).
+Plays a project (.json) shot by shot, or shows a glTF or USD scene.
 With no file it plays the small example film.
 
 Options:

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use corrode_core::color;
 use corrode_core::glam::{EulerRot, Mat4, Quat, Vec3};
-use corrode_core::gltf_import;
+use corrode_core::import;
 use corrode_core::scene::{
     Bounds, Environment, Light, LightKind, Material, Mesh, Node, Scene, Transform,
 };
@@ -345,7 +345,8 @@ impl Stage {
 
     /// Build a set where there is no folder to read from, as in a browser.
     /// `read` is asked for each model file by the name the set gives it,
-    /// and must hand back a `.glb`, or a `.gltf` with everything embedded.
+    /// and must hand back one with everything in it, such as a `.glb` or
+    /// a `.usdz`.
     pub fn build_from(
         set: &Set,
         read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
@@ -530,7 +531,7 @@ impl Stage {
         });
     }
 
-    /// Bring a glTF file into the scene under `root`, and return its
+    /// Bring a model file into the scene under `root`, and return its
     /// surface relative to `root`.
     fn add_model(
         &mut self,
@@ -540,11 +541,11 @@ impl Stage {
     ) -> Result<Vec<[Vec3; 3]>, String> {
         let file = object.file.as_deref().unwrap_or_default();
         let imported = match folder {
-            Models::Folder(folder) => gltf_import::load(folder.join(file)),
+            Models::Folder(folder) => import::load(folder.join(file)),
             Models::Read(read) => {
                 let bytes =
                     read(file).map_err(|error| format!("object \"{}\": {error}", object.id))?;
-                gltf_import::load_slice(&bytes)
+                import::load_slice(&bytes)
             }
         }
         .map_err(|error| format!("object \"{}\": {error}", object.id))?;

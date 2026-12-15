@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use corrode_core::gltf_import;
+use corrode_core::import;
 use corrode_core::scene::{LightKind, Projection, Scene, SceneStats};
 use serde::Serialize;
 
@@ -157,7 +157,7 @@ impl Report for Inspection {
 }
 
 pub fn run(input: &Path) -> Result<Inspection, String> {
-    let imported = gltf_import::load(input).map_err(|error| error.to_string())?;
+    let imported = import::load(input).map_err(|error| error.to_string())?;
     let scene = &imported.scene;
     let world = scene.world_matrices();
 

@@ -48,7 +48,7 @@ enum Command {
     Doctor,
     /// Describe what a glTF file holds, without rendering it.
     Inspect {
-        /// A .gltf or .glb file.
+        /// A glTF (.gltf, .glb) or USD (.usd, .usda, .usdc, .usdz) file.
         input: PathBuf,
     },
     /// Render a still picture of a glTF file.
@@ -614,7 +614,7 @@ struct AnimaticArgs {
 
 #[derive(clap::Args)]
 struct RenderArgs {
-    /// A .gltf or .glb file.
+    /// A glTF (.gltf, .glb) or USD (.usd, .usda, .usdc, .usdz) file.
     #[arg(required_unless_present = "demo")]
     input: Option<PathBuf>,
 
